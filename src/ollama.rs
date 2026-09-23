@@ -55,6 +55,16 @@ impl Message {
     }
 }
 
+/// Whether two model names refer to the same model. Ollama reports names
+/// with an explicit tag (`llama3:latest`) even when configured without one.
+pub fn same_model(a: &str, b: &str) -> bool {
+    fn norm(n: &str) -> std::borrow::Cow<'_, str> {
+        let base = n.rsplit('/').next().unwrap_or(n);
+        if base.contains(':') { n.into() } else { format!("{n}:latest").into() }
+    }
+    norm(a) == norm(b)
+}
+
 /// What `/api/show` reports about one model. `/api/tags` also carries a
 /// `capabilities` array but it is incomplete, so always ask `/api/show`.
 #[derive(Debug, Clone, Deserialize)]

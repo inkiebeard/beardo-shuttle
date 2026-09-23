@@ -9,7 +9,7 @@ use agent::{Agent, ConfirmRequest};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use config::Config;
-use ollama::Client;
+use ollama::{same_model, Client};
 use session::Session;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -89,7 +89,7 @@ async fn main() -> Result<()> {
     // last used with, falling back to the config default.
     match &cli.model {
         Some(model) => session.model = model.clone(),
-        None if session.model != config.model => {
+        None if !same_model(&session.model, &config.model) => {
             config.model = resolve_session_model(&client, &session.model, &config.model).await;
             session.model = config.model.clone();
         }
@@ -357,7 +357,7 @@ async fn print_model_card(client: &Client, model: &str) -> Result<()> {
     if !defaults.is_empty() {
         row("model defaults", defaults.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "));
     }
-    if let Some(rm) = client.running().await.ok().and_then(|r| r.into_iter().find(|r| r.name == model)) {
+    if let Some(rm) = client.running().await.ok().and_then(|r| r.into_iter().find(|r| same_model(&r.name, model))) {
         if let Some(ctx) = rm.context_length {
             row("loaded context", format!("{ctx} (resident now)"));
         }
@@ -367,7 +367,7 @@ async fn print_model_card(client: &Client, model: &str) -> Result<()> {
 
 async fn print_model_list(client: &Client, current: &str) -> Result<()> {
     for card in client.list_cards().await? {
-        let marker = if card.name == current { ui::paint(ui::PROMPT, "*") } else { " ".into() };
+        let marker = if same_model(&card.name, current) { ui::paint(ui::PROMPT, "*") } else { " ".into() };
         let caps = card.notable_capabilities();
         let caps = if caps.is_empty() { "-".to_string() } else { caps.join(", ") };
         println!(
@@ -386,7 +386,7 @@ async fn warn_if_context_overruns(agent: &Agent) {
     let Ok(running) = agent.client.running().await else { return };
     let Some(loaded) = running
         .into_iter()
-        .find(|r| r.name == agent.config.model)
+        .find(|r| same_model(&r.name, &agent.config.model))
         .and_then(|r| r.context_length)
     else {
         return;
