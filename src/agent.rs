@@ -1,0 +1,115 @@
+use crate::config::Config;
+use crate::ollama::{ChatOptions, Client, Message, Role};
+use crate::session::Session;
+use crate::tools::Registry;
+use anyhow::Result;
+use tokio::sync::{mpsc, oneshot};
+
+/// A request for the user to approve a tool call: prompt text plus the
+/// channel the answer comes back on. Handled by the UI event loop so the
+/// answer can be read from the same stdin stream as queued prompts.
+pub type ConfirmRequest = (String, oneshot::Sender<bool>);
+
+pub struct Agent {
+    pub client: Client,
+    pub registry: Registry,
+    pub config: Config,
+    pub confirm_tx: mpsc::UnboundedSender<ConfirmRequest>,
+}
+
+impl Agent {
+    /// Run one user turn to completion: call the model, execute any tool
+    /// calls it makes, feed results back, repeat until it answers in prose.
+    pub async fn turn(&self, session: &mut Session, input: &str) -> Result<()> {
+        session.push(Message::new(Role::User, input));
+        let defs = self.registry.definitions();
+
+        for _ in 0..self.config.max_tool_rounds {
+            session.trim_to_budget(self.config.context_tokens);
+            let mut reply = self.chat(&session.messages, &defs, self.opts()).await?;
+            if reply.content.is_empty() && reply.tool_calls.is_empty() && self.config.think != Some(false) {
+                eprintln!("{}", crate::ui::dim("[model produced only thinking; retrying with thinking off]"));
+                let opts = ChatOptions { think: Some(false), ..self.opts() };
+                reply = self.chat(&session.messages, &defs, opts).await?;
+            }
+            let calls = reply.tool_calls.clone();
+            session.push(reply);
+
+            if calls.is_empty() {
+                println!();
+                session.save()?;
+                return Ok(());
+            }
+
+            for call in calls {
+                let name = call.function.name.clone();
+                let args = call.function.arguments.clone();
+                let result = self.execute(&name, args).await;
+                session.push(Message::tool_result(&name, result));
+            }
+            session.save()?;
+        }
+        eprintln!("\n{}", crate::ui::dim(&format!("[stopped after {} tool rounds]", self.config.max_tool_rounds)));
+        Ok(())
+    }
+
+    fn opts(&self) -> ChatOptions {
+        ChatOptions {
+            think: self.config.think,
+            show_thinking: self.config.show_thinking,
+            options: self.config.options_json(),
+        }
+    }
+
+    async fn chat(&self, messages: &[Message], tools: &[serde_json::Value], opts: ChatOptions) -> Result<Message> {
+        self.client.chat_stream(&self.config.model, messages, tools, opts).await
+    }
+
+    async fn execute(&self, name: &str, args: serde_json::Value) -> String {
+        let Some(tool) = self.registry.get(name) else {
+            return format!("error: unknown tool `{name}`");
+        };
+        eprintln!("\n{}", crate::ui::paint(crate::ui::TOOL, &format!("⚙ {name} {}", compact_args(&args))));
+
+        if tool.needs_confirmation(&args) && !self.config.auto_approve && !self.confirm(name).await {
+            return "user declined to run this tool".into();
+        }
+        match tool.call(args).await {
+            Ok(out) => out,
+            Err(e) => {
+                eprintln!("{}", crate::ui::paint(crate::ui::ERR, &format!("  ✗ {e:#}")));
+                format!("error: {e:#}")
+            }
+        }
+    }
+
+    /// Ask the model to compress the session history into a summary.
+    pub async fn compact(&self, session: &mut Session) -> Result<()> {
+        let mut msgs = session.messages.clone();
+        msgs.push(Message::new(
+            Role::User,
+            "Summarise our conversation so far in a compact form that preserves every fact, \
+             file path, decision and open question needed to continue. Reply with only the summary.",
+        ));
+        let opts = ChatOptions { think: Some(false), show_thinking: false, ..self.opts() };
+        let reply = self.chat(&msgs, &[], opts).await?;
+        println!();
+        session.replace_history_with_summary(&reply.content);
+        session.save()
+    }
+}
+
+fn compact_args(args: &serde_json::Value) -> String {
+    let s = args.to_string();
+    if s.len() > 160 { format!("{}…", &s[..s.floor_char_boundary(160)]) } else { s }
+}
+
+impl Agent {
+    async fn confirm(&self, tool: &str) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self.confirm_tx.send((format!("  run {tool}? [y/N] "), tx)).is_err() {
+            return false;
+        }
+        rx.await.unwrap_or(false)
+    }
+}
