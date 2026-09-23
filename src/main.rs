@@ -153,6 +153,19 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Run `fut` unless Ctrl-C arrives first. Once the REPL has installed its
+/// Ctrl-C handler the default "kill the process" no longer applies, so any
+/// slow call made outside a turn must be raced against it explicitly.
+async fn cancellable<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        v = fut => Some(v),
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("\n{}", ui::dim("[cancelled]"));
+            None
+        }
+    }
+}
+
 const HELP: &str = "\
 /help              this message
 /clear             wipe this session's history
@@ -290,14 +303,21 @@ impl Repl {
             ("quit" | "exit" | "q", _) => return Ok(Flow::Quit),
             ("help", _) => println!("{HELP}"),
             ("clear", _) => { session.clear(); session.save()?; println!("cleared"); }
-            ("compact", _) => agent.compact(session).await?,
-            ("model", None) => print_model_card(&agent.client, &agent.config.model).await?,
+            ("compact", _) => {
+                if let Some(res) = cancellable(agent.compact(session)).await {
+                    res?;
+                }
+            }
+            ("model", None) => {
+                cancellable(print_model_card(&agent.client, &agent.config.model)).await.transpose()?;
+            }
             ("model", Some(arg)) if matches!(arg.trim(), "--list" | "-l" | "list") => {
-                print_model_list(&agent.client, &agent.config.model).await?
+                cancellable(print_model_list(&agent.client, &agent.config.model)).await.transpose()?;
             }
             ("model", Some(name)) => {
                 let name = name.trim().to_string();
-                match agent.client.show(&name).await {
+                let Some(shown) = cancellable(agent.client.show(&name)).await else { return Ok(Flow::Continue) };
+                match shown {
                     Ok(card) => {
                         if !card.supports_tools() && !agent.registry.names().is_empty() {
                             println!("{}", ui::dim("note: this model does not advertise tool support"));
