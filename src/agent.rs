@@ -78,9 +78,13 @@ impl Agent {
         let Some(tool) = self.registry.get(name) else {
             return format!("error: unknown tool `{name}`");
         };
-        eprintln!("\n{}", crate::ui::paint(crate::ui::TOOL, &format!("⚙ {name} {}", compact_args(&args))));
+        let confirm = tool.needs_confirmation(&args) && !self.config.auto_approve;
+        // When asking for approval, show every argument in full on its own
+        // line: a one-line summary can hide the part that matters.
+        let shown = if confirm { describe_args(&args) } else { compact_args(&args) };
+        eprintln!("\n{}", crate::ui::paint(crate::ui::TOOL, &format!("⚙ {name} {shown}")));
 
-        if tool.needs_confirmation(&args) && !self.config.auto_approve && !self.confirm(name).await {
+        if confirm && !self.confirm(name).await {
             return "user declined to run this tool".into();
         }
         match tool.call(args).await {
@@ -115,6 +119,28 @@ fn estimate_json_tokens(v: &[serde_json::Value]) -> usize {
 fn compact_args(args: &serde_json::Value) -> String {
     let s = args.to_string();
     if s.len() > 160 { format!("{}…", &s[..s.floor_char_boundary(160)]) } else { s }
+}
+
+/// One `key: value` line per argument, strings unquoted. Very long values
+/// are clipped but say how much was left out.
+fn describe_args(args: &serde_json::Value) -> String {
+    const MAX: usize = 2000;
+    let Some(obj) = args.as_object() else { return args.to_string() };
+    let mut out = String::new();
+    for (k, v) in obj {
+        let text = match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let shown = if text.len() > MAX {
+            let cut = text.floor_char_boundary(MAX);
+            format!("{}… [{} more bytes]", &text[..cut], text.len() - cut)
+        } else {
+            text
+        };
+        out.push_str(&format!("\n  {k}: {}", shown.replace('\n', "\n    ")));
+    }
+    out
 }
 
 impl Agent {
