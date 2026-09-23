@@ -29,7 +29,10 @@ impl Agent {
         for _ in 0..self.config.max_tool_rounds {
             let window = session.window(budget);
             let mut reply = self.chat(&window, &defs, self.opts()).await?;
-            if reply.content.is_empty() && reply.tool_calls.is_empty() && self.config.think != Some(false) {
+            let only_thinking = reply.content.is_empty()
+                && reply.tool_calls.is_empty()
+                && reply.thinking.as_deref().is_some_and(|t| !t.is_empty());
+            if only_thinking && self.config.think != Some(false) {
                 eprintln!("{}", crate::ui::dim("[model produced only thinking; retrying with thinking off]"));
                 let opts = ChatOptions { think: Some(false), ..self.opts() };
                 reply = self.chat(&window, &defs, opts).await?;
