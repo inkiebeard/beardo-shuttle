@@ -73,31 +73,49 @@ impl Session {
         self.messages.push(msg);
     }
 
+    /// Start a new user turn. Reasoning from earlier turns is dropped: models
+    /// only use thinking within the turn that produced it, and keeping it
+    /// would bloat both the session file and every request.
+    pub fn push_user(&mut self, input: &str) {
+        for m in &mut self.messages {
+            m.thinking = None;
+        }
+        self.push(Message::new(Role::User, input));
+    }
+
     /// Rough token estimate: ~4 chars per token.
-    fn estimate_tokens(m: &Message) -> usize {
+    pub fn estimate_tokens(m: &Message) -> usize {
         let calls: usize = m
             .tool_calls
             .iter()
             .map(|c| c.function.name.len() + c.function.arguments.to_string().len())
             .sum();
-        (m.content.len() + calls) / 4 + 4
+        let thinking = m.thinking.as_ref().map_or(0, String::len);
+        (m.content.len() + thinking + calls) / 4 + 4
     }
 
-    /// Drop the oldest non-system turns until the estimated size fits the
-    /// budget. Always keeps the system prompt and the latest user turn.
-    pub fn trim_to_budget(&mut self, budget: usize) {
-        let total = |msgs: &[Message]| msgs.iter().map(Self::estimate_tokens).sum::<usize>();
-        while total(&self.messages) > budget && self.messages.len() > 2 {
-            let idx = self.messages.iter().position(|m| m.role != Role::System).unwrap_or(1);
-            if idx >= self.messages.len() - 1 {
-                break;
-            }
-            self.messages.remove(idx);
-            // Never leave an orphaned tool result at the front of history.
-            while self.messages.get(idx).map(|m| m.role == Role::Tool).unwrap_or(false) {
-                self.messages.remove(idx);
-            }
+    /// The messages to send: the system prompt plus as many of the most
+    /// recent turns as fit the budget. Never drops the latest user turn or
+    /// anything after it, since that is the task in progress. The history
+    /// itself is left intact on disk.
+    pub fn window(&self, budget: usize) -> Vec<Message> {
+        let msgs = &self.messages;
+        let mut total: usize = msgs.iter().map(Self::estimate_tokens).sum();
+        let start = msgs.iter().position(|m| m.role != Role::System).unwrap_or(msgs.len());
+        let keep_from = msgs
+            .iter()
+            .rposition(|m| m.role == Role::User)
+            .unwrap_or(msgs.len().saturating_sub(1));
+        let mut end = start;
+        while end < keep_from && total > budget {
+            total -= Self::estimate_tokens(&msgs[end]);
+            end += 1;
         }
+        // Never leave an orphaned tool result at the front of history.
+        while end < keep_from && msgs[end].role == Role::Tool {
+            end += 1;
+        }
+        msgs[..start].iter().chain(&msgs[end..]).cloned().collect()
     }
 
     pub fn clear(&mut self) {
@@ -140,4 +158,54 @@ impl Session {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ollama::{FunctionCall, ToolCall};
+
+    fn msg(role: Role, len: usize) -> Message {
+        Message::new(role, "x".repeat(len))
+    }
+
+    #[test]
+    fn window_keeps_current_user_turn_through_long_tool_loops() {
+        let mut s = Session::new("t", "m", "sys");
+        s.push(msg(Role::User, 400));
+        s.push(msg(Role::Assistant, 400));
+        s.push(msg(Role::User, 40)); // the task in progress
+        for _ in 0..5 {
+            let mut call = msg(Role::Assistant, 0);
+            call.tool_calls.push(ToolCall {
+                function: FunctionCall { name: "read_file".into(), arguments: serde_json::json!({}) },
+            });
+            s.push(call);
+            s.push(Message::tool_result("read_file", "y".repeat(4000)));
+        }
+        let w = s.window(100);
+        assert_eq!(w[0].role, Role::System);
+        assert_eq!(w[1].role, Role::User);
+        assert_eq!(w[1].content.len(), 40);
+        // History on disk is untouched.
+        assert_eq!(s.messages.len(), 14);
+    }
+
+    #[test]
+    fn window_drops_oldest_and_orphaned_tool_results() {
+        let mut s = Session::new("t", "m", "sys");
+        let mut call = msg(Role::Assistant, 400);
+        call.tool_calls.push(ToolCall {
+            function: FunctionCall { name: "x".into(), arguments: serde_json::json!({}) },
+        });
+        s.push(msg(Role::User, 400));
+        s.push(call);
+        s.push(Message::tool_result("x", "y".repeat(40)));
+        s.push(msg(Role::Assistant, 40));
+        s.push(msg(Role::User, 40));
+        let w = s.window(50);
+        assert!(w.iter().skip(1).all(|m| m.role != Role::Tool));
+        assert_eq!(w.last().unwrap().role, Role::User);
+    }
+
 }

@@ -21,16 +21,18 @@ impl Agent {
     /// Run one user turn to completion: call the model, execute any tool
     /// calls it makes, feed results back, repeat until it answers in prose.
     pub async fn turn(&self, session: &mut Session, input: &str) -> Result<()> {
-        session.push(Message::new(Role::User, input));
+        session.push_user(input);
         let defs = self.registry.definitions();
+        // Tool schemas ride along with every request, so they count too.
+        let budget = self.config.context_tokens.saturating_sub(estimate_json_tokens(&defs));
 
         for _ in 0..self.config.max_tool_rounds {
-            session.trim_to_budget(self.config.context_tokens);
-            let mut reply = self.chat(&session.messages, &defs, self.opts()).await?;
+            let window = session.window(budget);
+            let mut reply = self.chat(&window, &defs, self.opts()).await?;
             if reply.content.is_empty() && reply.tool_calls.is_empty() && self.config.think != Some(false) {
                 eprintln!("{}", crate::ui::dim("[model produced only thinking; retrying with thinking off]"));
                 let opts = ChatOptions { think: Some(false), ..self.opts() };
-                reply = self.chat(&session.messages, &defs, opts).await?;
+                reply = self.chat(&window, &defs, opts).await?;
             }
             let calls = reply.tool_calls.clone();
             session.push(reply);
@@ -97,6 +99,10 @@ impl Agent {
         session.replace_history_with_summary(&reply.content);
         session.save()
     }
+}
+
+fn estimate_json_tokens(v: &[serde_json::Value]) -> usize {
+    serde_json::to_string(v).map_or(0, |s| s.len() / 4)
 }
 
 fn compact_args(args: &serde_json::Value) -> String {
