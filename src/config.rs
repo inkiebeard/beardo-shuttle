@@ -67,7 +67,9 @@ impl Default for Config {
             show_thinking: false,
             tools: vec![],
             idle_timeout_secs: 600,
-            options: toml::value::Table::new(),
+            // Must cover context_tokens: Ollama's own default window is far
+            // smaller and it silently truncates anything past it.
+            options: toml::value::Table::from_iter([("num_ctx".to_string(), toml::Value::Integer(32768))]),
         }
     }
 }
@@ -150,7 +152,6 @@ impl Config {
         let path = Self::path();
         std::fs::create_dir_all(path.parent().unwrap())?;
         let mut cfg = Self::default();
-        cfg.options.insert("num_ctx".into(), toml::Value::Integer(32768));
         cfg.tools.push(ExternalTool {
             name: "example_echo".into(),
             description: "Example external tool: echoes its JSON arguments back.".into(),
