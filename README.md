@@ -11,7 +11,7 @@ cargo build --release   # binary at target/release/shuttle
 ```
 
 Requires a running Ollama and a model that supports tool calling
-(`qwen3.5:9b` is the default; `mistral-small` also works). `shuttle models`
+(`qwen3.5:4b` is the default; `mistral-small` also works). `shuttle models`
 lists what's installed.
 
 ## Use
@@ -63,12 +63,15 @@ answer; when that happens the shuttle retries once with thinking disabled.
 | `list_dir`     | list a directory tree (skips hidden/target/node_modules) |          |
 | `search_files` | regex search across files, `path:line: text`             |          |
 | `write_file`   | write or append a file                                   | yes      |
-| `run_command`  | `sh -c` in the working dir, with timeout                 | yes      |
+| `run_command`  | `sh -c` (`cmd /C` on Windows) in the working dir, with timeout | yes |
 | `fetch_url`    | fetch a page, HTML converted to readable text            |          |
 
 Tools with side effects prompt `run this? [y/N]` unless `-y` is passed or
-`auto_approve = true` is set in config. Tool output is capped at ~24k chars so a
-single call can't swamp the context.
+`auto_approve = true` is set in config. When asking, the shuttle prints every
+argument in full on its own line, so a long command or file path can't hide
+past the edge of a summary. Tool output is capped at ~24k chars (and single
+lines at 2k) so one call can't swamp the context. `run_command` timeouts are
+capped at 600s and keep whatever output arrived before the kill.
 
 ## Environment context
 
@@ -89,8 +92,10 @@ falls back to the configured default.
 
 Sessions are JSON files in `~/Library/Application Support/beardo-shuttle/sessions/`
 (or `$XDG_DATA_HOME/beardo-shuttle/sessions/` on Linux). The full history is kept
-on disk; before each model call the oldest turns are dropped to fit
-`context_tokens`. `/compact` asks the model to summarise the history into one
+on disk; before each model call only the oldest turns that don't fit
+`context_tokens` are left out of the request (the current question and its tool
+rounds are always sent). Reasoning from earlier turns is not kept. Session
+names may contain letters, digits, `-`, `_` and `.`. `/compact` asks the model to summarise the history into one
 turn when you want to free context without losing the thread.
 
 ## Config
@@ -99,7 +104,7 @@ turn when you want to free context without losing the thread.
 
 ```toml
 host = "http://localhost:11434"
-model = "qwen3.5:9b"
+model = "qwen3.5:4b"
 system_prompt = "..."
 context_tokens = 24000
 max_tool_rounds = 12
@@ -140,6 +145,7 @@ name = "jira_issue"
 description = "Fetch a Jira issue by key"
 command = "/usr/local/bin/jira-fetch.sh"
 confirm = false
+timeout_secs = 60      # killed after this long (default 60)
 parameters = { type = "object", properties = { key = { type = "string" } }, required = ["key"] }
 ```
 
