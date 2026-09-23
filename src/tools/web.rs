@@ -84,7 +84,8 @@ impl Tool for FetchUrl {
 }
 
 fn looks_like_html(s: &str) -> bool {
-    let head = s.trim_start().get(..64).unwrap_or(s).to_ascii_lowercase();
+    let s = s.trim_start();
+    let head = s[..s.floor_char_boundary(64)].to_ascii_lowercase();
     head.starts_with("<!doctype html") || head.starts_with("<html")
 }
 

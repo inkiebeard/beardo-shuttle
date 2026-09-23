@@ -20,6 +20,9 @@ fn parse<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T> {
     serde_json::from_value(args).context("invalid tool arguments")
 }
 
+/// Longest single line any tool returns before clipping it.
+const MAX_LINE: usize = 2000;
+
 pub struct ReadFile { pub root: PathBuf }
 
 #[derive(Deserialize)]
@@ -53,6 +56,9 @@ impl Tool for ReadFile {
         let path = resolve(&self.root, &a.path);
         let start = a.start_line.unwrap_or(1).max(1);
         let end = a.end_line.unwrap_or(usize::MAX);
+        if end < start {
+            bail!("end_line {end} is before start_line {start}");
+        }
         let file = tokio::fs::File::open(&path)
             .await
             .with_context(|| format!("reading {}", path.display()))?;
@@ -72,11 +78,19 @@ impl Tool for ReadFile {
             if seen > end {
                 break;
             }
-            if body.len() >= MAX_OUTPUT {
+            // Clip each line too: one minified or log line can be megabytes.
+            let text = if line.len() > MAX_LINE {
+                let cut = line.floor_char_boundary(MAX_LINE);
+                format!("{}…[line truncated, {} bytes]", &line[..cut], line.len())
+            } else {
+                line
+            };
+            let entry = format!("{seen:>5} | {text}\n");
+            if kept > 0 && body.len() + entry.len() > MAX_OUTPUT {
                 clipped = true;
                 break;
             }
-            body.push_str(&format!("{seen:>5} | {line}\n"));
+            body.push_str(&entry);
             kept += 1;
         }
         if kept == 0 {
@@ -124,30 +138,36 @@ impl Tool for ListDir {
             bail!("{} does not exist", root.display());
         }
         let depth = a.max_depth.unwrap_or(1).clamp(1, 6);
-        let mut lines = vec![];
-        let mut total = 0usize;
-        for entry in walkdir::WalkDir::new(&root)
-            .min_depth(1)
-            .max_depth(depth)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| !is_noise(e.file_name().to_string_lossy().as_ref()))
-        {
-            let entry = entry?;
-            let rel = entry.path().strip_prefix(&root).unwrap_or(entry.path());
-            let suffix = if entry.file_type().is_dir() { "/" } else { "" };
-            total += rel.as_os_str().len() + 2;
-            if total > MAX_OUTPUT {
-                lines.push("...[truncated; narrow the path or reduce max_depth]".into());
-                break;
-            }
-            lines.push(format!("{}{suffix}", rel.display()));
-        }
-        if lines.is_empty() {
-            return Ok("(empty)".into());
-        }
-        Ok(truncate(lines.join("\n"), MAX_OUTPUT))
+        // Walking a big tree is blocking work; keep it off the async runtime
+        // so Ctrl-C and typed input are still serviced meanwhile.
+        tokio::task::spawn_blocking(move || list_tree(&root, depth)).await?
     }
+}
+
+fn list_tree(root: &Path, depth: usize) -> Result<String> {
+    let mut lines = vec![];
+    let mut total = 0usize;
+    for entry in walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(depth)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| !is_noise(e.file_name().to_string_lossy().as_ref()))
+        .filter_map(Result::ok)
+    {
+        let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
+        let suffix = if entry.file_type().is_dir() { "/" } else { "" };
+        total += rel.as_os_str().len() + 2;
+        if total > MAX_OUTPUT {
+            lines.push("...[truncated; narrow the path or reduce max_depth]".into());
+            break;
+        }
+        lines.push(format!("{}{suffix}", rel.display()));
+    }
+    if lines.is_empty() {
+        return Ok("(empty)".into());
+    }
+    Ok(truncate(lines.join("\n"), MAX_OUTPUT))
 }
 
 fn is_noise(name: &str) -> bool {
@@ -187,30 +207,48 @@ impl Tool for SearchFiles {
         let re = regex::Regex::new(&a.pattern).context("invalid regex")?;
         let root = resolve(&self.root, &a.path);
         let limit = a.max_results.unwrap_or(50).min(500);
-        let mut hits = vec![];
-        'outer: for entry in walkdir::WalkDir::new(&root)
-            .into_iter()
-            .filter_entry(|e| e.depth() == 0 || !is_noise(e.file_name().to_string_lossy().as_ref()))
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
-        {
-            let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-            for (i, line) in text.lines().enumerate() {
-                if re.is_match(line) {
-                    let rel = entry.path().strip_prefix(&self.root).unwrap_or(entry.path());
-                    let line = line.trim();
-                    hits.push(format!("{}:{}: {}", rel.display(), i + 1, &line[..line.len().min(400)]));
-                    if hits.len() >= limit {
-                        break 'outer;
-                    }
+        let base = self.root.clone();
+        tokio::task::spawn_blocking(move || search_tree(&re, &root, &base, limit)).await?
+    }
+}
+
+/// Files bigger than this are skipped by search; they are almost always
+/// logs, data or build output, and reading them whole is slow.
+const MAX_SEARCH_FILE: u64 = 4 * 1024 * 1024;
+
+fn search_tree(re: &regex::Regex, root: &Path, base: &Path, limit: usize) -> Result<String> {
+    let mut hits = vec![];
+    'outer: for entry in walkdir::WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_noise(e.file_name().to_string_lossy().as_ref()))
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+    {
+        if entry.metadata().map_or(true, |m| m.len() > MAX_SEARCH_FILE) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+        // A NUL near the start means binary; skip it without decoding.
+        if bytes[..bytes.len().min(8192)].contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else { continue };
+        for (i, line) in text.lines().enumerate() {
+            if re.is_match(line) {
+                let rel = entry.path().strip_prefix(base).unwrap_or(entry.path());
+                let line = line.trim();
+                let line = &line[..line.floor_char_boundary(400)];
+                hits.push(format!("{}:{}: {}", rel.display(), i + 1, line));
+                if hits.len() >= limit {
+                    break 'outer;
                 }
             }
         }
-        if hits.is_empty() {
-            return Ok("no matches".into());
-        }
-        Ok(truncate(hits.join("\n"), MAX_OUTPUT))
     }
+    if hits.is_empty() {
+        return Ok("no matches".into());
+    }
+    Ok(truncate(hits.join("\n"), MAX_OUTPUT))
 }
 
 pub struct WriteFile { pub root: PathBuf }
