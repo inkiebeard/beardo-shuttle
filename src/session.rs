@@ -1,6 +1,6 @@
 use crate::config::data_dir;
 use crate::ollama::{Message, Role};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -18,8 +18,16 @@ fn sessions_dir() -> PathBuf {
     data_dir().join("sessions")
 }
 
-fn path_for(name: &str) -> PathBuf {
-    sessions_dir().join(format!("{name}.json"))
+/// Session names become file names, so keep them to a plain, safe charset:
+/// no separators or leading dot that could escape the sessions directory.
+fn path_for(name: &str) -> Result<PathBuf> {
+    let ok = !name.is_empty()
+        && !name.starts_with('.')
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !ok {
+        bail!("invalid session name `{name}`: use letters, digits, '-', '_' or '.'");
+    }
+    Ok(sessions_dir().join(format!("{name}.json")))
 }
 
 impl Session {
@@ -37,25 +45,30 @@ impl Session {
     /// Load a session, keeping whichever model it was last used with. Pass
     /// `default_model` for the case where the session is new.
     pub fn load_or_new(name: &str, default_model: &str, system_prompt: &str) -> Result<Self> {
-        let path = path_for(name);
+        let path = path_for(name)?;
         if !path.exists() {
             return Ok(Self::new(name, default_model, system_prompt));
         }
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        let mut session: Session = serde_json::from_str(&raw)?;
+        let mut session: Session = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing {}", path.display()))?;
         if session.model.is_empty() {
             session.model = default_model.to_string();
         }
         Ok(session)
     }
 
+    /// Write via a temp file and rename, so a crash mid-write can never leave
+    /// a truncated, unloadable session behind.
     pub fn save(&mut self) -> Result<()> {
         self.updated = Utc::now();
         std::fs::create_dir_all(sessions_dir())?;
-        let path = path_for(&self.name);
-        std::fs::write(&path, serde_json::to_string_pretty(self)?)
-            .with_context(|| format!("writing {}", path.display()))
+        let path = path_for(&self.name)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(self)?)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
     }
 
     /// Rewrite the system turn from the configured prompt plus current
@@ -133,6 +146,13 @@ impl Session {
     }
 
     pub fn list() -> Result<Vec<(String, DateTime<Utc>)>> {
+        // Only the header is needed; serde skips the message bodies rather
+        // than allocating them.
+        #[derive(Deserialize)]
+        struct Header {
+            name: String,
+            updated: DateTime<Utc>,
+        }
         let dir = sessions_dir();
         if !dir.exists() {
             return Ok(vec![]);
@@ -143,16 +163,17 @@ impl Session {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(s) = serde_json::from_str::<Session>(&std::fs::read_to_string(&path)?) {
-                out.push((s.name, s.updated));
+            let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+            if let Ok(h) = serde_json::from_str::<Header>(&raw) {
+                out.push((h.name, h.updated));
             }
         }
-        out.sort_by(|a, b| b.1.cmp(&a.1));
+        out.sort_by_key(|s| std::cmp::Reverse(s.1));
         Ok(out)
     }
 
     pub fn delete(name: &str) -> Result<()> {
-        let path = path_for(name);
+        let path = path_for(name)?;
         if path.exists() {
             std::fs::remove_file(path)?;
         }
@@ -208,4 +229,11 @@ mod tests {
         assert_eq!(w.last().unwrap().role, Role::User);
     }
 
+    #[test]
+    fn rejects_path_like_session_names() {
+        assert!(path_for("../x").is_err());
+        assert!(path_for("a/b").is_err());
+        assert!(path_for(".hidden").is_err());
+        assert!(path_for("my-proj_1.2").is_ok());
+    }
 }
