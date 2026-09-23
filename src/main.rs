@@ -73,13 +73,7 @@ async fn main() -> Result<()> {
         return run_cmd(cmd, &config).await;
     }
 
-    let mut registry = Registry::builtin(std::env::current_dir()?);
-    for spec in config.tools.clone() {
-        registry.register(Box::new(tools::external::ExternalTool::new(spec)));
-    }
-    if cli.no_tools {
-        registry = Registry { tools: vec![] };
-    }
+    let registry = if cli.no_tools { Registry { tools: vec![] } } else { build_registry(&config)? };
 
     let mut session = Session::load_or_new(&cli.session, &config.model, &config.system_prompt)?;
     session.refresh_system(&config.system_prompt);
@@ -138,10 +132,7 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
                 Some(raw) => serde_json::from_str(&raw)?,
                 None => serde_json::json!({}),
             };
-            let mut registry = Registry::builtin(std::env::current_dir()?);
-            for spec in config.tools.clone() {
-                registry.register(Box::new(tools::external::ExternalTool::new(spec)));
-            }
+            let registry = build_registry(config)?;
             let tool = registry.get(&name).ok_or_else(|| anyhow::anyhow!("unknown tool `{name}`"))?;
             println!("{}", tool.call(args).await?);
         }
@@ -151,6 +142,14 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn build_registry(config: &Config) -> Result<Registry> {
+    let mut registry = Registry::builtin(std::env::current_dir()?);
+    for spec in config.tools.clone() {
+        registry.register(Box::new(tools::external::ExternalTool::new(spec)));
+    }
+    Ok(registry)
 }
 
 /// Run `fut` unless Ctrl-C arrives first. Once the REPL has installed its
