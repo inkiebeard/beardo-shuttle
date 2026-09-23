@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::ollama::{ChatOptions, Client, Message, Role};
 use crate::session::Session;
 use crate::tools::Registry;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use tokio::sync::{mpsc, oneshot};
 
 /// A request for the user to approve a tool call: prompt text plus the
@@ -37,6 +37,7 @@ impl Agent {
                 let opts = ChatOptions { think: Some(false), ..self.opts() };
                 reply = self.chat(&window, &defs, opts).await?;
             }
+
             if reply.tool_calls.is_empty() {
                 session.push(reply);
                 println!();
@@ -98,15 +99,22 @@ impl Agent {
 
     /// Ask the model to compress the session history into a summary.
     pub async fn compact(&self, session: &mut Session) -> Result<()> {
-        let mut msgs = session.messages.clone();
-        msgs.push(Message::new(
+        let instruction = Message::new(
             Role::User,
             "Summarise our conversation so far in a compact form that preserves every fact, \
              file path, decision and open question needed to continue. Reply with only the summary.",
-        ));
+        );
+        // Summarise what fits in the window; sending more would only have
+        // Ollama silently cut the front of the prompt, system turn included.
+        let budget = self.config.context_tokens.saturating_sub(Session::estimate_tokens(&instruction));
+        let mut msgs = session.window(budget);
+        msgs.push(instruction);
         let opts = ChatOptions { think: Some(false), show_thinking: false, ..self.opts() };
         let reply = self.chat(&msgs, &[], opts).await?;
         println!();
+        if reply.content.trim().is_empty() {
+            bail!("model returned an empty summary; history left unchanged");
+        }
         session.replace_history_with_summary(&reply.content);
         session.save()
     }
