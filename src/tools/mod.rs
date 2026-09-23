@@ -6,6 +6,8 @@ pub mod web;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Anything the model can call. Implement this to add an integration.
 #[async_trait]
@@ -81,4 +83,47 @@ pub fn truncate(s: String, max_chars: usize) -> String {
         end -= 1;
     }
     format!("{}\n...[truncated {} chars]", &s[..end], s.len() - end)
+}
+
+/// What a pipe has produced so far: the first `cap` bytes plus a total count.
+#[derive(Default)]
+pub struct Captured {
+    pub kept: Vec<u8>,
+    pub total: usize,
+}
+
+impl Captured {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.kept).into_owned()
+    }
+
+    /// A note for the model when some of the stream was dropped.
+    pub fn clip_note(&self, section: &str) -> String {
+        if self.total > self.kept.len() {
+            format!("
+[{section} truncated: kept {} of {} bytes]", self.kept.len(), self.total)
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// Keep the first `cap` bytes but keep draining to the end, so a chatty child
+/// never blocks on a full pipe and never costs us more than `cap` of memory.
+/// Writes into a shared sink so the caller can still read what arrived if it
+/// has to give up on the stream (timeout, or a background process holding
+/// the pipe open).
+pub async fn capture(mut reader: impl AsyncRead + Unpin, cap: usize, sink: Arc<Mutex<Captured>>) {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let mut s = sink.lock().unwrap();
+                s.total += n;
+                let take = cap.saturating_sub(s.kept.len()).min(n);
+                s.kept.extend_from_slice(&buf[..take]);
+            }
+        }
+    }
 }

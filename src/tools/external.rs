@@ -1,8 +1,10 @@
-use super::{truncate, Tool};
+use super::{capture, truncate, Captured, Tool, MAX_OUTPUT};
 use crate::config::ExternalTool as Spec;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
 /// Wraps a config-declared executable as a tool. Arguments are passed as JSON
@@ -25,20 +27,47 @@ impl Tool for ExternalTool {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("spawning {}", self.spec.command))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(args.to_string().as_bytes()).await?;
+
+        let out = Arc::new(Mutex::new(Captured::default()));
+        let err = Arc::new(Mutex::new(Captured::default()));
+        let stdout = child.stdout.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
+        let stdin = child.stdin.take();
+        let input = args.to_string();
+        let run = async {
+            // A tool that ignores stdin may exit before reading it; that is
+            // not an error, so a broken pipe here is ignored.
+            let feed = async {
+                if let Some(mut stdin) = stdin {
+                    let _ = stdin.write_all(input.as_bytes()).await;
+                }
+            };
+            tokio::join!(
+                feed,
+                capture(stdout, MAX_OUTPUT, out.clone()),
+                capture(stderr, 4096, err.clone()),
+                child.wait()
+            )
+            .3
+        };
+        let timeout = Duration::from_secs(self.spec.timeout_secs);
+        let status = match tokio::time::timeout(timeout, run).await {
+            Ok(status) => status?,
+            Err(_) => {
+                let _ = child.kill().await;
+                anyhow::bail!("{} timed out after {}s and was killed", self.spec.name, timeout.as_secs());
+            }
+        };
+
+        let (out, err) = (out.lock().unwrap(), err.lock().unwrap());
+        let mut text = out.text();
+        text.push_str(&out.clip_note("stdout"));
+        if !status.success() {
+            text.push_str(&format!("\n[exit code {}]\n{}", status.code().unwrap_or(-1), err.text()));
         }
-        let output = child.wait_with_output().await?;
-        let mut out = String::from_utf8_lossy(&output.stdout).to_string();
-        if !output.status.success() {
-            out.push_str(&format!(
-                "\n[exit code {}]\n{}",
-                output.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        Ok(truncate(out, 24_000))
+        Ok(truncate(text, MAX_OUTPUT))
     }
 }

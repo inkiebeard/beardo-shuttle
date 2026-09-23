@@ -1,41 +1,11 @@
-use super::{Tool, MAX_OUTPUT};
+use super::{capture, Captured, Tool, MAX_OUTPUT};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
-
-/// Keep the first `cap` bytes but keep draining to the end, so a chatty child
-/// never blocks on a full pipe and never costs us more than `cap` of memory.
-/// Returns the kept text and the total byte count.
-async fn capture(mut reader: impl AsyncRead + Unpin, cap: usize) -> (String, usize) {
-    let mut kept: Vec<u8> = Vec::new();
-    let mut total = 0usize;
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                total += n;
-                if kept.len() < cap {
-                    let take = (cap - kept.len()).min(n);
-                    kept.extend_from_slice(&buf[..take]);
-                }
-            }
-        }
-    }
-    (String::from_utf8_lossy(&kept).into_owned(), total)
-}
-
-fn note_if_clipped(section: &str, kept: usize, total: usize) -> String {
-    if total > kept {
-        format!("\n[{section} truncated: kept {kept} of {total} bytes]")
-    } else {
-        String::new()
-    }
-}
 
 pub struct RunCommand { pub cwd: PathBuf }
 
@@ -46,6 +16,12 @@ struct Args {
     timeout_secs: Option<u64>,
 }
 
+/// Upper bound on a model-chosen timeout.
+const MAX_TIMEOUT_SECS: u64 = 600;
+/// How long to keep reading after the shell exits. A background process that
+/// inherited stdout (`server &`) would otherwise hold the pipe open forever.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
 #[cfg(unix)]
 fn shell_command(command: &str) -> (String, Vec<String>) {
     ("sh".to_owned(), vec!["-c".to_owned(), command.to_owned()])
@@ -54,6 +30,34 @@ fn shell_command(command: &str) -> (String, Vec<String>) {
 #[cfg(windows)]
 fn shell_command(command: &str) -> (String, Vec<String>) {
     ("cmd".to_owned(), vec!["/C".to_owned(), command.to_owned()])
+}
+
+/// Kills the child's whole process group if dropped while armed, so
+/// cancelling a turn (Ctrl-C) takes down grandchildren too, not just `sh`.
+struct GroupGuard(Option<u32>);
+
+impl GroupGuard {
+    fn kill(&mut self) {
+        let Some(_id) = self.0.take() else { return };
+        #[cfg(unix)]
+        unsafe {
+            libc::killpg(_id as i32, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &_id.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        self.kill();
+    }
 }
 
 #[async_trait]
@@ -67,7 +71,7 @@ impl Tool for RunCommand {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "The shell command line to run" },
-                "timeout_secs": { "type": "integer", "description": "Kill after this many seconds (default 60)" }
+                "timeout_secs": { "type": "integer", "description": "Kill after this many seconds (default 60, max 600)" }
             },
             "required": ["command"]
         })
@@ -75,7 +79,7 @@ impl Tool for RunCommand {
     fn needs_confirmation(&self, _: &Value) -> bool { true }
     async fn call(&self, args: Value) -> Result<String> {
         let a: Args = serde_json::from_value(args).context("invalid tool arguments")?;
-        let timeout = Duration::from_secs(a.timeout_secs.unwrap_or(60));
+        let timeout = Duration::from_secs(a.timeout_secs.unwrap_or(60).clamp(1, MAX_TIMEOUT_SECS));
         let (shell, args) = shell_command(&a.command);
         let mut child = tokio::process::Command::new(shell);
         child
@@ -94,46 +98,58 @@ impl Tool for RunCommand {
         }
 
         let mut child = child.spawn().context("spawning shell")?;
+        let mut guard = GroupGuard(child.id());
 
-        #[cfg(unix)]
-        let group = child.id().map(|id| id as i32);
-        let stdout = child.stdout.take().expect("piped");
-        let stderr = child.stderr.take().expect("piped");
         // Leave headroom under the output ceiling for the notes and exit code.
         const OUT_CAP: usize = MAX_OUTPUT - 4096;
         const ERR_CAP: usize = 4096;
-        let collect = async {
-            tokio::join!(capture(stdout, OUT_CAP), capture(stderr, ERR_CAP), child.wait())
+        let out = Arc::new(Mutex::new(Captured::default()));
+        let err = Arc::new(Mutex::new(Captured::default()));
+        let mut out_task = tokio::spawn(capture(child.stdout.take().expect("piped"), OUT_CAP, out.clone()));
+        let mut err_task = tokio::spawn(capture(child.stderr.take().expect("piped"), ERR_CAP, err.clone()));
+
+        let status = match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(status) => {
+                // Exited normally: anything it left running in the background
+                // is the user's business, not ours to kill.
+                guard.0 = None;
+                status.ok()
+            }
+            Err(_) => {
+                guard.kill();
+                let _ = child.kill().await;
+                None
+            }
         };
+        let drained = tokio::time::timeout(DRAIN_GRACE, async {
+            let _ = (&mut out_task).await;
+            let _ = (&mut err_task).await;
+        })
+        .await
+        .is_ok();
+        out_task.abort();
+        err_task.abort();
 
-        let ((stdout, out_total), (stderr, err_total), status) =
-            match tokio::time::timeout(timeout, collect).await {
-                Ok(res) => res,
-                Err(_) => {
-                    #[cfg(unix)]
-                    if let Some(pgid) = group {
-                        unsafe { libc::killpg(pgid, libc::SIGKILL) };
-                    }
-                    #[cfg(windows)]
-                    {
-                        let _ = child.kill().await;
-                    }
-                    return Ok(format!("command timed out after {}s and was killed", timeout.as_secs()));
-                }
-            };
-
-        let mut out = String::new();
+        let (out, err) = (out.lock().unwrap(), err.lock().unwrap());
+        let mut text = String::new();
+        let stdout = out.text();
         if !stdout.trim().is_empty() {
-            out.push_str(&stdout);
-            out.push_str(&note_if_clipped("stdout", stdout.len(), out_total));
+            text.push_str(&stdout);
+            text.push_str(&out.clip_note("stdout"));
         }
+        let stderr = err.text();
         if !stderr.trim().is_empty() {
-            out.push_str("\n[stderr]\n");
-            out.push_str(&stderr);
-            out.push_str(&note_if_clipped("stderr", stderr.len(), err_total));
+            text.push_str("\n[stderr]\n");
+            text.push_str(&stderr);
+            text.push_str(&err.clip_note("stderr"));
         }
-        let code = status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
-        out.push_str(&format!("\n[exit code {code}]"));
-        Ok(out)
+        if !drained && status.is_some() {
+            text.push_str("\n[output still open after the command exited (background process?); stopped reading]");
+        }
+        match status {
+            Some(s) => text.push_str(&format!("\n[exit code {}]", s.code().unwrap_or(-1))),
+            None => text.push_str(&format!("\n[command timed out after {}s and was killed]", timeout.as_secs())),
+        }
+        Ok(text)
     }
 }

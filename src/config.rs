@@ -41,6 +41,13 @@ pub struct ExternalTool {
     pub parameters: serde_json::Value,
     #[serde(default)]
     pub confirm: bool,
+    /// Kill the process if it runs longer than this.
+    #[serde(default = "default_tool_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_tool_timeout() -> u64 {
+    60
 }
 
 fn empty_schema() -> serde_json::Value {
@@ -155,6 +162,7 @@ impl Config {
                 "required": ["text"]
             }),
             confirm: false,
+            timeout_secs: default_tool_timeout(),
         });
         std::fs::write(&path, toml::to_string_pretty(&cfg)?)?;
         Ok(path)
