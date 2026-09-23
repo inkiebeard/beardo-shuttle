@@ -305,6 +305,8 @@ impl Repl {
                         agent.config.model = name.clone();
                         session.model = name.clone();
                         session.save()?;
+                        // A different model loads with its own window.
+                        self.context_checked = false;
                         println!("model: {name}");
                     }
                     Err(e) => println!("{} {e:#}", ui::paint(ui::ERR, "cannot switch:")),
