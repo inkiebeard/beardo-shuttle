@@ -177,7 +177,7 @@ fn write_thinking_footer(
 ) -> Result<()> {
     let Some(started) = started else { return Ok(()) };
     if *in_thinking {
-        write!(out, "{}\n", ui::RESET)?;
+        writeln!(out, "{}", ui::RESET)?;
         *in_thinking = false;
     }
     writeln!(out, "{}", ui::dim(&format!("\u{1f4ad} thought for {}s", started.elapsed().as_secs())))?;
