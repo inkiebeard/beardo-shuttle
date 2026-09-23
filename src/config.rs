@@ -155,7 +155,7 @@ impl Config {
         cfg.tools.push(ExternalTool {
             name: "example_echo".into(),
             description: "Example external tool: echoes its JSON arguments back.".into(),
-            command: "cat".into(),
+            command: if cfg!(windows) { "more" } else { "cat" }.into(),
             args: vec![],
             parameters: serde_json::json!({
                 "type": "object",
