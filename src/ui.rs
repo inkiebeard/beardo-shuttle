@@ -11,32 +11,39 @@ const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 /// stderr isn't a terminal.
 pub struct Spinner {
     handle: Option<JoinHandle<()>>,
-    label: Arc<Mutex<&'static str>>,
+    /// Current label, and whether the spinner has been cleared. Frames are
+    /// drawn while holding this lock, so none can land after the clear.
+    state: Arc<Mutex<(&'static str, bool)>>,
 }
 
 impl Spinner {
     pub fn start(label: &'static str) -> Self {
-        let label = Arc::new(Mutex::new(label));
+        let state = Arc::new(Mutex::new((label, false)));
         if !std::io::stderr().is_terminal() {
-            return Self { handle: None, label };
+            return Self { handle: None, state };
         }
-        let shared = label.clone();
+        let shared = state.clone();
         let started = Instant::now();
         let handle = tokio::spawn(async move {
             let mut i = 0;
             loop {
-                let text = *shared.lock().unwrap();
-                eprint!("\r\x1b[2K{GRAY}{} {text} {}s{RESET}", FRAMES[i % FRAMES.len()], started.elapsed().as_secs());
-                let _ = std::io::stderr().flush();
+                {
+                    let st = shared.lock().unwrap();
+                    if st.1 {
+                        return;
+                    }
+                    eprint!("\r\x1b[2K{GRAY}{} {} {}s{RESET}", FRAMES[i % FRAMES.len()], st.0, started.elapsed().as_secs());
+                    let _ = std::io::stderr().flush();
+                }
                 i += 1;
                 tokio::time::sleep(Duration::from_millis(80)).await;
             }
         });
-        Self { handle: Some(handle), label }
+        Self { handle: Some(handle), state }
     }
 
     pub fn set_label(&self, label: &'static str) {
-        *self.label.lock().unwrap() = label;
+        self.state.lock().unwrap().0 = label;
     }
 
     pub fn stop(mut self) {
@@ -46,6 +53,8 @@ impl Spinner {
     fn clear(&mut self) {
         if let Some(h) = self.handle.take() {
             h.abort();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.1 = true;
             eprint!("\r\x1b[2K");
             let _ = std::io::stderr().flush();
         }
