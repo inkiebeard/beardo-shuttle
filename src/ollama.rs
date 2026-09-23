@@ -324,7 +324,7 @@ impl Client {
         let mut thinking_started: Option<std::time::Instant> = None;
         let mut content_started = false;
 
-        while let Some(chunk) = stream.next().await {
+        'stream: while let Some(chunk) = stream.next().await {
             buf.extend_from_slice(&chunk.map_err(|e| self.explain(e))?);
             while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -370,7 +370,7 @@ impl Client {
                     assembled.tool_calls.extend(msg.tool_calls);
                 }
                 if parsed.done {
-                    break;
+                    break 'stream;
                 }
             }
         }
