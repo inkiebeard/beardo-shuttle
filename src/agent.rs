@@ -37,20 +37,24 @@ impl Agent {
                 let opts = ChatOptions { think: Some(false), ..self.opts() };
                 reply = self.chat(&window, &defs, opts).await?;
             }
-            let calls = reply.tool_calls.clone();
-            session.push(reply);
-
-            if calls.is_empty() {
+            if reply.tool_calls.is_empty() {
+                session.push(reply);
                 println!();
                 session.save()?;
                 return Ok(());
             }
 
-            for call in calls {
-                let name = call.function.name.clone();
-                let args = call.function.arguments.clone();
-                let result = self.execute(&name, args).await;
-                session.push(Message::tool_result(&name, result));
+            // Run every call before touching history, so a turn cancelled
+            // mid-round never leaves tool calls without their results.
+            let mut results = Vec::with_capacity(reply.tool_calls.len());
+            for call in &reply.tool_calls {
+                let name = &call.function.name;
+                let result = self.execute(name, call.function.arguments.clone()).await;
+                results.push(Message::tool_result(name, result));
+            }
+            session.push(reply);
+            for r in results {
+                session.push(r);
             }
             session.save()?;
         }
