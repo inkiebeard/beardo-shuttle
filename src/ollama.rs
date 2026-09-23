@@ -237,17 +237,17 @@ impl Client {
 
     /// Full details for one model, from `/api/show`.
     pub async fn show(&self, model: &str) -> Result<ModelCard> {
-        let mut card: ModelCard = self
+        let resp = self
             .http
             .post(format!("{}/api/show", self.host))
             .json(&serde_json::json!({ "model": model }))
             .send()
             .await
-            .context("connecting to ollama")?
-            .error_for_status()
-            .context("model not found")?
-            .json()
-            .await?;
+            .map_err(|e| self.explain(e))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            bail!("model `{model}` not found");
+        }
+        let mut card: ModelCard = resp.error_for_status().context("ollama /api/show")?.json().await?;
         card.name = model.to_string();
         Ok(card)
     }
