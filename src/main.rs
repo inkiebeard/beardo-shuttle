@@ -329,9 +329,12 @@ impl Repl {
 
 /// Use the model a session remembers, unless it has since been removed from
 /// Ollama, in which case say so and fall back to the configured default.
+/// If Ollama can't be reached at all, keep the remembered model rather than
+/// forgetting it over what may be a momentary outage.
 async fn resolve_session_model(client: &Client, remembered: &str, default: &str) -> String {
     match client.show(remembered).await {
         Ok(_) => remembered.to_string(),
+        Err(_) if client.list_models().await.is_err() => remembered.to_string(),
         Err(_) => {
             eprintln!(
                 "{}",
