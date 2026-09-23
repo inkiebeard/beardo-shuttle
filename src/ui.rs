@@ -100,9 +100,21 @@ pub fn set_input_mode(mode: InputMode) {
 #[cfg(not(unix))]
 pub fn set_input_mode(_: InputMode) {}
 
-fn prev_utf8_boundary(line: &[u8], mut index: usize) -> usize {
-    while index > 0 && line[index - 1] & 0xc0 == 0x80 {
-        index -= 1;
+/// Start of the character that ends at `index`.
+fn prev_utf8_boundary(line: &[u8], index: usize) -> usize {
+    let mut i = index.saturating_sub(1);
+    while i > 0 && line[i] & 0xc0 == 0x80 {
+        i -= 1;
+    }
+    i
+}
+
+fn next_utf8_boundary(line: &[u8], mut index: usize) -> usize {
+    if index < line.len() {
+        index += 1;
+    }
+    while index < line.len() && line[index] & 0xc0 == 0x80 {
+        index += 1;
     }
     index
 }
@@ -135,14 +147,13 @@ fn apply_escape_sequence(line: &mut Vec<u8>, cursor: &mut usize, seq: &[u8]) {
     match seq {
         b"\x1bb" | b"\x1b[1;3D" | b"\x1b[1;5D" => *cursor = word_left(line, *cursor),
         b"\x1bf" | b"\x1b[1;3C" | b"\x1b[1;5C" => *cursor = word_right(line, *cursor),
-        b"\x1b[H" | b"\x1b[1~" => *cursor = 0,
-        b"\x1b[F" | b"\x1b[4~" | b"\x1b[8~" => *cursor = line.len(),
-        b"\x1b[D" => *cursor = (*cursor).saturating_sub(1),
-        b"\x1b[C" => *cursor = (*cursor).min(line.len()),
+        b"\x1b[H" | b"\x1bOH" | b"\x1b[1~" => *cursor = 0,
+        b"\x1b[F" | b"\x1bOF" | b"\x1b[4~" | b"\x1b[8~" => *cursor = line.len(),
+        b"\x1b[D" | b"\x1bOD" => *cursor = prev_utf8_boundary(line, *cursor),
+        b"\x1b[C" | b"\x1bOC" => *cursor = next_utf8_boundary(line, *cursor),
         b"\x1b[3~" => {
-            if *cursor < line.len() {
-                line.remove(*cursor);
-            }
+            let end = next_utf8_boundary(line, *cursor);
+            line.drain(*cursor..end);
         }
         _ => {}
     }
@@ -150,8 +161,19 @@ fn apply_escape_sequence(line: &mut Vec<u8>, cursor: &mut usize, seq: &[u8]) {
 
 fn handle_byte(line: &mut Vec<u8>, cursor: &mut usize, byte: u8, escape: &mut Option<Vec<u8>>) -> Option<()> {
     if let Some(seq) = escape.as_mut() {
+        // Enter always ends the line, even straight after a lone Esc.
+        if matches!(byte, b'\n' | b'\r') {
+            *escape = None;
+            return Some(());
+        }
         seq.push(byte);
-        if is_escape_final(byte) {
+        // `ESC [` and `ESC O` introduce longer sequences; anything else
+        // after ESC is a two-byte Alt chord.
+        let done = match seq.len() {
+            2 => !matches!(byte, b'[' | b'O'),
+            n => is_escape_final(byte) || n >= 16,
+        };
+        if done {
             let seq = std::mem::take(escape).unwrap();
             apply_escape_sequence(line, cursor, &seq);
         }
@@ -173,7 +195,6 @@ fn handle_byte(line: &mut Vec<u8>, cursor: &mut usize, byte: u8, escape: &mut Op
             line.drain(start..*cursor);
             *cursor = start;
         }
-        0x04 if line.is_empty() => return Some(()),
         b if b < 0x20 => {}
         b => {
             line.insert(*cursor, b);
@@ -184,7 +205,8 @@ fn handle_byte(line: &mut Vec<u8>, cursor: &mut usize, byte: u8, escape: &mut Op
 }
 
 /// Read stdin on a dedicated thread, assembling lines ourselves so it works
-/// in both input modes. The channel closes on EOF or Ctrl-D.
+/// in both input modes. The channel closes on EOF, which is Ctrl-D in cooked
+/// mode; in streaming mode Ctrl-D is just an ignored control byte.
 pub fn spawn_stdin_reader() -> tokio::sync::mpsc::UnboundedReceiver<String> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     std::thread::spawn(move || {
@@ -194,12 +216,19 @@ pub fn spawn_stdin_reader() -> tokio::sync::mpsc::UnboundedReceiver<String> {
         let mut line: Vec<u8> = Vec::new();
         let mut cursor = 0usize;
         let mut escape = None;
+        let mut after_cr = false;
         loop {
             let read = match stdin.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
             for &byte in &chunk[..read] {
+                // Treat CRLF (Windows consoles, pasted text) as one Enter.
+                let skip = after_cr && byte == b'\n';
+                after_cr = byte == b'\r';
+                if skip {
+                    continue;
+                }
                 if handle_byte(&mut line, &mut cursor, byte, &mut escape).is_some() {
                     let text = String::from_utf8_lossy(&line).into_owned();
                     line.clear();
@@ -312,5 +341,45 @@ mod tests {
         handle_byte(&mut line, &mut cursor, b'~', &mut escape);
         assert_eq!(String::from_utf8(line.clone()).unwrap(), "acd");
         assert_eq!(cursor, 1);
+    }
+
+    fn feed(line: &mut Vec<u8>, cursor: &mut usize, bytes: &[u8]) -> bool {
+        let mut escape = None;
+        let mut emitted = false;
+        for &b in bytes {
+            emitted |= handle_byte(line, cursor, b, &mut escape).is_some();
+        }
+        emitted
+    }
+
+    #[test]
+    fn right_arrow_moves_and_arrows_step_whole_characters() {
+        let mut line = "aé".as_bytes().to_vec();
+        let mut cursor = line.len();
+        feed(&mut line, &mut cursor, b"\x1b[D");
+        assert_eq!(cursor, 1);
+        feed(&mut line, &mut cursor, b"\x1b[D\x1b[C");
+        assert_eq!(cursor, 1);
+        feed(&mut line, &mut cursor, b"\x1bOC");
+        assert_eq!(cursor, 3);
+        feed(&mut line, &mut cursor, b"\x1b[D\x1b[3~");
+        assert_eq!(String::from_utf8(line).unwrap(), "a");
+    }
+
+    #[test]
+    fn backspace_removes_a_whole_multibyte_character() {
+        let mut line = "aé".as_bytes().to_vec();
+        let mut cursor = line.len();
+        feed(&mut line, &mut cursor, b"\x7f");
+        assert_eq!(line, b"a");
+        assert_eq!(cursor, 1);
+    }
+
+    #[test]
+    fn enter_after_lone_escape_still_submits() {
+        let mut line = b"hi".to_vec();
+        let mut cursor = 2;
+        assert!(feed(&mut line, &mut cursor, b"\x1b\r"));
+        assert_eq!(line, b"hi");
     }
 }
