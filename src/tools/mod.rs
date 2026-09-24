@@ -40,7 +40,7 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn builtin(cwd: std::path::PathBuf) -> Self {
+    pub fn builtin(cwd: std::path::PathBuf, search: crate::config::SearchConfig) -> Self {
         let tools: Vec<Box<dyn Tool>> = vec![
             Box::new(fs::ReadFile { root: cwd.clone() }),
             Box::new(fs::ListDir { root: cwd.clone() }),
@@ -48,6 +48,7 @@ impl Registry {
             Box::new(fs::WriteFile { root: cwd.clone() }),
             Box::new(shell::RunCommand { cwd }),
             Box::new(web::FetchUrl::new()),
+            Box::new(web::WebSearch::new(search)),
         ];
         Self { tools }
     }

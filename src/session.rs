@@ -1,4 +1,4 @@
-use crate::config::data_dir;
+use crate::config::{data_dir, Overrides};
 use crate::ollama::{Message, Role};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -12,6 +12,9 @@ pub struct Session {
     pub created: DateTime<Utc>,
     pub updated: DateTime<Utc>,
     pub messages: Vec<Message>,
+    /// Config values this session overrides, set with /set.
+    #[serde(default, skip_serializing_if = "Overrides::is_empty")]
+    pub settings: Overrides,
 }
 
 fn sessions_dir() -> PathBuf {
@@ -39,6 +42,7 @@ impl Session {
             created: now,
             updated: now,
             messages: vec![Message::new(Role::System, system_prompt)],
+            settings: Overrides::new(),
         }
     }
 

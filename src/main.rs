@@ -1,5 +1,6 @@
 mod agent;
 mod config;
+mod markdown;
 mod ollama;
 mod session;
 mod tools;
@@ -8,7 +9,7 @@ mod ui;
 use agent::{Agent, ConfirmRequest};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use config::Config;
+use config::{Config, Overrides};
 use ollama::{same_model, Client};
 use session::Session;
 use std::collections::VecDeque;
@@ -62,36 +63,19 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let mut config = Config::load()?;
-    if let Some(m) = &cli.model { config.model = m.clone(); }
-    if let Some(h) = cli.host { config.host = h; }
-    if cli.yes { config.auto_approve = true; }
-    if cli.show_thinking { config.show_thinking = true; }
-    if cli.no_think { config.think = Some(false); }
+    let mut base = Config::load()?;
+    if let Some(m) = &cli.model { base.model = m.clone(); }
+    let cli_settings = launch_settings(&cli);
+    let (config, _) = base.with_overrides(&cli_settings);
 
     if let Some(cmd) = cli.cmd {
         return run_cmd(cmd, &config).await;
     }
 
-    let registry = if cli.no_tools { Registry { tools: vec![] } } else { build_registry(&config)? };
-
-    let mut session = Session::load_or_new(&cli.session, &config.model, &config.system_prompt)?;
-    session.refresh_system(&config.system_prompt);
-
-    let client = Client::new(&config.host, std::time::Duration::from_secs(config.idle_timeout_secs));
-    // An explicit -m wins; otherwise the session resumes on the model it was
-    // last used with, falling back to the config default.
-    match &cli.model {
-        Some(model) => session.model = model.clone(),
-        None if !same_model(&session.model, &config.model) => {
-            config.model = resolve_session_model(&client, &session.model, &config.model).await;
-            session.model = config.model.clone();
-        }
-        None => {}
-    }
-
+    let session = Session::load_or_new(&cli.session, &config.model, &config.system_prompt)?;
     let (confirm_tx, confirm_rx) = mpsc::unbounded_channel();
-    let agent = Agent { client, registry, config: config.clone(), confirm_tx };
+    let client = Client::new(&config.host, Duration::from_secs(config.idle_timeout_secs));
+    let agent = Agent { client, registry: Registry { tools: vec![] }, config, confirm_tx };
 
     let one_shot = if cli.prompt.is_empty() {
         None
@@ -101,7 +85,23 @@ async fn main() -> Result<()> {
         Some(cli.prompt.join(" "))
     };
 
-    let mut ui = Repl { agent, session, lines: ui::spawn_stdin_reader(), confirm_rx, queue: VecDeque::new(), stdin_closed: false, context_checked: false };
+    let mut ui = Repl {
+        agent, session, lines: ui::spawn_stdin_reader(), confirm_rx, queue: VecDeque::new(),
+        stdin_closed: false, context_checked: false, base, cli_settings, no_tools: cli.no_tools,
+    };
+    for problem in ui.apply_settings()? {
+        eprintln!("{}", ui::dim(&format!("ignoring session setting {problem}")));
+    }
+    // An explicit -m wins; otherwise the session resumes on the model it was
+    // last used with, falling back to the config default.
+    match &cli.model {
+        Some(model) => ui.session.model = model.clone(),
+        None if !same_model(&ui.session.model, &ui.base.model) => {
+            ui.session.model = resolve_session_model(&ui.agent.client, &ui.session.model, &ui.base.model).await;
+        }
+        None => {}
+    }
+    ui.agent.config.model = ui.session.model.clone();
     let result = match one_shot {
         Some(prompt) => ui.run_turn(&prompt).await.map(|_| ()),
         None => ui.run().await,
@@ -144,8 +144,19 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Launch flags as settings, layered over the session's own so a flag wins
+/// for this run without being saved into the session.
+fn launch_settings(cli: &Cli) -> Overrides {
+    let mut o = Overrides::new();
+    if let Some(h) = &cli.host { o.insert("host".into(), h.clone().into()); }
+    if cli.yes { o.insert("auto_approve".into(), true.into()); }
+    if cli.show_thinking { o.insert("show_thinking".into(), true.into()); }
+    if cli.no_think { o.insert("think".into(), false.into()); }
+    o
+}
+
 fn build_registry(config: &Config) -> Result<Registry> {
-    let mut registry = Registry::builtin(std::env::current_dir()?);
+    let mut registry = Registry::builtin(std::env::current_dir()?, config.search.clone());
     for spec in config.tools.clone() {
         registry.register(Box::new(tools::external::ExternalTool::new(spec)));
     }
@@ -173,8 +184,13 @@ const HELP: &str = "\
 /model --list      list installed models and their capabilities
 /model <name>      switch model
 /tools             list registered tools
-/thinking          toggle display of the model's thinking
-/think on|off      enable/disable the model's thinking phase
+/config            show the settings in effect
+/set               list this session's settings
+/set <key> <val>   override a config key for this session, e.g.
+                   /set search.region au-en   /set options.temperature 0.2
+/unset <key>       revert a key to the config value
+/thinking          toggle display of the model's thinking (session setting)
+/think on|off      enable/disable the model's thinking phase (session setting)
 /sessions          list saved sessions
 /quit              exit";
 
@@ -187,11 +203,58 @@ struct Repl {
     queue: VecDeque<String>,
     stdin_closed: bool,
     context_checked: bool,
+    /// The config file plus -m: what session settings are layered over.
+    base: Config,
+    /// Launch flags, layered last. A /set of the same key replaces one.
+    cli_settings: Overrides,
+    no_tools: bool,
 }
 
 enum Flow { Continue, Quit }
 
 impl Repl {
+    /// Rebuild the effective config: the config file, then this session's
+    /// settings, then launch flags. Returns the session settings that no
+    /// longer apply, which are skipped.
+    fn apply_settings(&mut self) -> Result<Vec<String>> {
+        let (config, problems) = self.base.with_overrides(&self.session.settings);
+        let (mut config, _) = config.with_overrides(&self.cli_settings);
+        config.model = self.session.model.clone();
+        self.session.refresh_system(&config.system_prompt);
+        if !self.no_tools {
+            self.agent.registry = build_registry(&config)?;
+        }
+        if config.host != self.agent.config.host || config.idle_timeout_secs != self.agent.config.idle_timeout_secs {
+            self.agent.client = Client::new(&config.host, Duration::from_secs(config.idle_timeout_secs));
+        }
+        self.agent.config = config;
+        Ok(problems)
+    }
+
+    /// Set (Some) or clear (None) one session setting and apply it now.
+    fn change_setting(&mut self, key: &str, value: Option<serde_json::Value>) -> Result<()> {
+        if key == "model" {
+            anyhow::bail!("use /model to switch models");
+        }
+        match value {
+            Some(value) => {
+                self.agent.config.with_setting(key, &value)?;
+                self.session.settings.insert(key.to_string(), value);
+            }
+            None if self.session.settings.remove(key).is_none() => {
+                anyhow::bail!("`{key}` is not set in this session");
+            }
+            None => {}
+        }
+        // A choice made now beats the flag the shuttle was launched with.
+        self.cli_settings.remove(key);
+        self.apply_settings()?;
+        self.session.save()?;
+        // num_ctx or the host may have changed.
+        self.context_checked = false;
+        Ok(())
+    }
+
     async fn run(&mut self) -> Result<()> {
         eprintln!(
             "shuttle · {} · session `{}` · {} msgs · /help for commands",
@@ -331,13 +394,42 @@ impl Repl {
                     Err(e) => println!("{} {e:#}", ui::paint(ui::ERR, "cannot switch:")),
                 }
             }
+            ("config", _) => match toml::to_string_pretty(&agent.config) {
+                Ok(text) => println!("{}", text.trim_end()),
+                Err(e) => println!("{} {e}", ui::paint(ui::ERR, "error:")),
+            },
+            ("set", None) if session.settings.is_empty() => println!("no session settings; /set <key> <value>"),
+            ("set", None) => for (k, v) in &session.settings { println!("{k} = {v}"); },
+            ("set", Some(arg)) => {
+                let arg = arg.trim();
+                let (key, raw) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    println!("usage: /set <key> <value>");
+                } else {
+                    match self.change_setting(key, Some(config::parse_setting_value(raw))) {
+                        Ok(()) => println!("{key} = {} (this session)", self.session.settings[key]),
+                        Err(e) => println!("{} {e:#}", ui::paint(ui::ERR, "cannot set:")),
+                    }
+                }
+            }
+            ("unset", Some(key)) => {
+                let key = key.trim();
+                match self.change_setting(key, None) {
+                    Ok(()) => println!("{key} reverted to the config value"),
+                    Err(e) => println!("{} {e:#}", ui::paint(ui::ERR, "cannot unset:")),
+                }
+            }
             ("tools", _) => println!("{}", agent.registry.names().join("\n")),
             ("thinking", _) => {
-                agent.config.show_thinking = !agent.config.show_thinking;
-                println!("show thinking: {}", if agent.config.show_thinking { "on" } else { "off" });
+                let on = !agent.config.show_thinking;
+                self.change_setting("show_thinking", Some(on.into()))?;
+                println!("show thinking: {}", if on { "on" } else { "off" });
             }
-            ("think", Some("off")) => { agent.config.think = Some(false); println!("thinking disabled"); }
-            ("think", Some("on")) => { agent.config.think = Some(true); println!("thinking enabled"); }
+            ("think", Some(v @ ("on" | "off"))) => {
+                self.change_setting("think", Some((v == "on").into()))?;
+                println!("thinking {}", if v == "on" { "enabled" } else { "disabled" });
+            }
             ("think", _) => println!("thinking: {}", match agent.config.think { Some(false) => "off", Some(true) => "on", None => "model default" }),
             ("sessions", _) => for (n, t) in Session::list()? { println!("{n:<24} {}", t.format("%Y-%m-%d %H:%M")); },
             _ => println!("unknown command; /help"),

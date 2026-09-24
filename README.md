@@ -27,7 +27,7 @@ shuttle --no-think "..."                         # disable the thinking phase (f
 shuttle sessions | forget <name> | models | init
 ```
 
-REPL commands: `/help /clear /compact /model /tools /thinking /think on|off /sessions /quit`.
+REPL commands: `/help /clear /compact /model /tools /config /set /unset /thinking /think on|off /sessions /quit`.
 
 `/model` with no argument prints the current model's card: family, parameter
 count, quantization, maximum context, capabilities, the model's own default
@@ -47,6 +47,15 @@ in the reader itself. Suppressing echo alone would match the heuristic Ghostty
 and iTerm2 use to spot a password prompt (canonical mode with echo off), which
 made every response turn on macOS secure keyboard entry and show the lock icon.
 
+Replies are rendered for the terminal as they stream: tables are drawn with
+aligned columns (long cells wrap, and the table shrinks to fit the window),
+`**bold**`, `*italic*` and `` `code` `` become terminal styles, headings are
+highlighted, lists get bullets with hanging indents, and prose wraps at word
+boundaries at `wrap_width` columns (default 100, or the window if narrower).
+Text still appears word by word; only a table waits until its last row has
+arrived. `/set markdown false` shows the raw text, and output piped to a file
+or another program is never rendered.
+
 ## Thinking models
 
 Reasoning models such as qwen3.5 stream a separate `thinking` field before the
@@ -64,6 +73,7 @@ answer; when that happens the shuttle retries once with thinking disabled.
 | `search_files` | regex search across files, `path:line: text`             |          |
 | `write_file`   | write or append a file                                   | yes      |
 | `run_command`  | `sh -c` (`cmd /C` on Windows) in the working dir, with timeout | yes |
+| `web_search`   | search the web; top results as title, URL, snippet       |          |
 | `fetch_url`    | fetch a page, HTML converted to readable text            |          |
 
 Tools with side effects prompt `run this? [y/N]` unless `-y` is passed or
@@ -72,6 +82,11 @@ argument in full on its own line, so a long command or file path can't hide
 past the edge of a summary. Tool output is capped at ~24k chars (and single
 lines at 2k) so one call can't swamp the context. `run_command` timeouts are
 capped at 600s and keep whatever output arrived before the kill.
+
+`web_search` uses DuckDuckGo's no-JavaScript results page by default, which
+needs no key but is not an official API: it can change or rate-limit, and the
+tool says so when it does. Brave (API key) and SearXNG (your own instance, with
+the `json` format enabled) are the sturdier options; see `[search]` below.
 
 ## Environment context
 
@@ -110,12 +125,22 @@ context_tokens = 24000
 max_tool_rounds = 12
 auto_approve = false
 show_thinking = false
+markdown = true        # render replies' Markdown in the terminal
+wrap_width = 100       # prose wrap column; 0 = full terminal width
 # think = false        # uncomment to disable the thinking phase
 
 idle_timeout_secs = 600
 [options]              # passed verbatim to Ollama
 num_ctx = 32768
 # temperature = 0.7
+
+[search]
+provider = "duckduckgo"  # or "brave", "searxng"
+# region = "au-en"       # provider's own format: DuckDuckGo kl, Brave country, SearXNG language
+safe_search = "moderate" # off | moderate | strict
+max_results = 8
+# brave_api_key = "..."  # or set BRAVE_API_KEY
+# searxng_url = "http://localhost:8080"
 ```
 
 `idle_timeout_secs` bounds how long Ollama may send *nothing* before the
@@ -128,6 +153,29 @@ Anything under `[options]` goes straight to Ollama's `options` object, so
 `num_ctx` matters: `context_tokens` is only the shuttle's own trimming budget,
 and if it exceeds the window Ollama loaded, Ollama silently truncates the
 prompt. After the first turn the shuttle compares the two and warns once.
+
+### Per-session settings
+
+Any config key can be overridden for one session with `/set`, using its dotted
+path. The value is read as TOML, so numbers, booleans and arrays keep their
+type and anything else is taken as a string; `null` clears an optional key.
+
+```
+/set search.region au-en
+/set options.temperature 0.2
+/set system_prompt "You are terse."
+/set               # list this session's settings
+/unset search.region
+/config            # show everything in effect
+```
+
+Settings are saved with the session and applied on top of the config file each
+time it loads; launch flags such as `--no-think` apply on top of both, until a
+`/set` of the same key. `/think` and `/thinking` are session settings too.
+Unknown keys and values of the wrong type are refused, and a saved setting
+that stops fitting (after a config change, say) is skipped with a warning.
+Keys under `options` are free-form since they go to Ollama verbatim. The model
+is the one exception: switch it with `/model`.
 
 Note that the `capabilities` array from Ollama's `/api/tags` listing is
 incomplete; the shuttle reads `/api/show` per model instead, which is why

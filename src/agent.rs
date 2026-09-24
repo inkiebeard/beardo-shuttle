@@ -68,6 +68,7 @@ impl Agent {
             think: self.config.think,
             show_thinking: self.config.show_thinking,
             options: self.config.options_json(),
+            markdown: self.config.markdown.then_some(self.config.wrap_width),
         }
     }
 

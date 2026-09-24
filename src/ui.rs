@@ -252,6 +252,46 @@ pub fn spawn_stdin_reader() -> tokio::sync::mpsc::UnboundedReceiver<String> {
     rx
 }
 
+/// Columns in the terminal stdout is attached to, if it can be found.
+pub fn terminal_width() -> Option<usize> {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n: &usize| n > 0)
+        .or_else(platform_width)
+}
+
+#[cfg(unix)]
+fn platform_width() -> Option<usize> {
+    // SAFETY: TIOCGWINSZ only writes a winsize into the struct we pass.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    (ok && ws.ws_col > 0).then_some(ws.ws_col as usize)
+}
+
+#[cfg(windows)]
+fn platform_width() -> Option<usize> {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleScreenBufferInfo, GetStdHandle, CONSOLE_SCREEN_BUFFER_INFO, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: the call only writes into the struct we pass, and fails
+    // cleanly when stdout is not a console.
+    let info = unsafe {
+        let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+        if GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) == 0 {
+            return None;
+        }
+        info
+    };
+    let cols = i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1;
+    usize::try_from(cols).ok().filter(|&n| n > 0)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn platform_width() -> Option<usize> {
+    None
+}
+
 // A few fixed ANSI colours; no themes, no crate.
 pub const RESET: &str = "\x1b[0m";
 pub const PROMPT: &str = "\x1b[1;36m";      // bold cyan marker

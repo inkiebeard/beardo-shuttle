@@ -156,6 +156,9 @@ pub struct ChatOptions {
     pub show_thinking: bool,
     /// Passed straight through as Ollama's `options` object.
     pub options: Option<Value>,
+    /// Render the reply's Markdown, wrapping prose at this width (0 for the
+    /// terminal's). None prints it as it comes.
+    pub markdown: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -323,6 +326,16 @@ impl Client {
         let mut spinner = Some(spinner);
         let mut thinking_started: Option<std::time::Instant> = None;
         let mut content_started = false;
+        let mut markdown = opts
+            .markdown
+            .filter(|_| std::io::IsTerminal::is_terminal(&std::io::stdout()))
+            .map(|wrap| {
+                // One column spare: writing into the last one makes some
+                // terminals wrap early.
+                let cols = ui::terminal_width().unwrap_or(100).saturating_sub(1);
+                let wrap = if wrap == 0 { cols } else { wrap.min(cols) };
+                crate::markdown::Markdown::new(wrap, cols)
+            });
 
         'stream: while let Some(chunk) = stream.next().await {
             buf.extend_from_slice(&chunk.map_err(|e| self.explain(e))?);
@@ -363,7 +376,10 @@ impl Client {
                             write_thinking_footer(&mut out, &mut in_thinking, thinking_started)?;
                             writeln!(out)?;
                         }
-                        write!(out, "{}", msg.content)?;
+                        match markdown.as_mut() {
+                            Some(md) => write!(out, "{}", md.push(&msg.content))?,
+                            None => write!(out, "{}", msg.content)?,
+                        }
                         out.flush()?;
                         assembled.content.push_str(&msg.content);
                     }
@@ -373,6 +389,9 @@ impl Client {
                     break 'stream;
                 }
             }
+        }
+        if let Some(md) = markdown.as_mut() {
+            write!(out, "{}", md.finish())?;
         }
         if !content_started {
             write_thinking_footer(&mut out, &mut in_thinking, thinking_started)?;

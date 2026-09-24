@@ -18,6 +18,12 @@ pub struct Config {
     pub think: Option<bool>,
     /// Print thinking tokens (dimmed) as they stream.
     pub show_thinking: bool,
+    /// Render replies' Markdown (tables, emphasis, lists) for the terminal.
+    /// Only applies when stdout is a terminal.
+    pub markdown: bool,
+    /// Wrap prose at this many columns, or the terminal's width if that is
+    /// narrower. 0 means always the terminal's width.
+    pub wrap_width: usize,
     pub tools: Vec<ExternalTool>,
     /// Give up if Ollama sends nothing at all for this long. Deliberately
     /// generous: a cold load of a large model is silent for minutes, while a
@@ -26,6 +32,124 @@ pub struct Config {
     /// Passed verbatim to Ollama as its `options` object, e.g. num_ctx,
     /// temperature, top_p, num_predict, repeat_penalty.
     pub options: toml::value::Table,
+    /// Settings for the web_search tool.
+    pub search: SearchConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchProvider { DuckDuckGo, Brave, SearXNG }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SafeSearch { Off, Moderate, Strict }
+
+/// Print the enums by their config spelling.
+macro_rules! config_name {
+    ($t:ty) => {
+        impl std::fmt::Display for $t {
+            fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                let v = serde_json::to_value(self).map_err(|_| std::fmt::Error)?;
+                f.write_str(v.as_str().unwrap_or_default())
+            }
+        }
+    };
+}
+config_name!(SearchProvider);
+config_name!(SafeSearch);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchConfig {
+    pub provider: SearchProvider,
+    /// Passed in the provider's own format: DuckDuckGo `kl` ("au-en"),
+    /// Brave `country` ("AU"), SearXNG `language` ("en-AU").
+    pub region: Option<String>,
+    pub safe_search: SafeSearch,
+    pub max_results: usize,
+    /// Falls back to the BRAVE_API_KEY environment variable.
+    pub brave_api_key: Option<String>,
+    /// Base URL of a SearXNG instance with the JSON format enabled.
+    pub searxng_url: Option<String>,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            provider: SearchProvider::DuckDuckGo,
+            region: None,
+            safe_search: SafeSearch::Moderate,
+            max_results: 8,
+            brave_api_key: None,
+            searxng_url: None,
+        }
+    }
+}
+
+/// Per-session settings: dotted config keys ("search.region",
+/// "options.temperature") mapped to the value that replaces the configured
+/// one. Any config key can be overridden this way without new code.
+pub type Overrides = serde_json::Map<String, serde_json::Value>;
+
+impl Config {
+    /// Apply each override in turn. One that no longer fits (the key was
+    /// removed, or the value has the wrong type) is skipped and reported
+    /// rather than failing the rest.
+    pub fn with_overrides(&self, overrides: &Overrides) -> (Self, Vec<String>) {
+        let mut config = self.clone();
+        let mut problems = vec![];
+        for (key, value) in overrides {
+            match config.with_setting(key, value) {
+                Ok(c) => config = c,
+                Err(e) => problems.push(format!("{key}: {e:#}")),
+            }
+        }
+        (config, problems)
+    }
+
+    /// A copy with one dotted key replaced, checked by round-tripping the
+    /// whole config through serde so a bad type is caught here.
+    pub fn with_setting(&self, key: &str, value: &serde_json::Value) -> Result<Self> {
+        let mut tree = serde_json::to_value(self)?;
+        set_path(&mut tree, key, value.clone())?;
+        serde_json::from_value(tree).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+}
+
+/// Only existing keys may be set, so a typo fails loudly instead of being
+/// ignored by serde. `options` is free-form: it goes to Ollama verbatim.
+fn set_path(tree: &mut serde_json::Value, key: &str, value: serde_json::Value) -> Result<()> {
+    let free_form = key.starts_with("options.");
+    let mut node = tree;
+    let mut parts = key.split('.').peekable();
+    while let Some(part) = parts.next() {
+        let obj = node
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("unknown setting `{key}`"))?;
+        if part.is_empty() || !(free_form || obj.contains_key(part)) {
+            anyhow::bail!("unknown setting `{key}`");
+        }
+        if parts.peek().is_none() {
+            obj.insert(part.to_string(), value);
+            return Ok(());
+        }
+        node = obj.entry(part).or_insert_with(|| serde_json::json!({}));
+    }
+    anyhow::bail!("empty setting name")
+}
+
+/// Read a /set value as TOML (so `5`, `0.2`, `true`, `["a"]` and quoted
+/// strings keep their type), falling back to a bare string. `null` clears an
+/// optional setting.
+pub fn parse_setting_value(raw: &str) -> serde_json::Value {
+    if raw == "null" {
+        return serde_json::Value::Null;
+    }
+    toml::from_str::<toml::Table>(&format!("v = {raw}"))
+        .ok()
+        .and_then(|mut t| t.remove("v"))
+        .and_then(|v| serde_json::to_value(v).ok())
+        .unwrap_or_else(|| serde_json::Value::String(raw.to_string()))
 }
 
 /// A tool implemented by an external executable. Arguments arrive as JSON on
@@ -65,11 +189,14 @@ impl Default for Config {
             auto_approve: false,
             think: None,
             show_thinking: false,
+            markdown: true,
+            wrap_width: 100,
             tools: vec![],
             idle_timeout_secs: 600,
             // Must cover context_tokens: Ollama's own default window is far
             // smaller and it silently truncates anything past it.
             options: toml::value::Table::from_iter([("num_ctx".to_string(), toml::Value::Integer(32768))]),
+            search: SearchConfig::default(),
         }
     }
 }
@@ -77,8 +204,9 @@ impl Default for Config {
 const DEFAULT_SYSTEM: &str = r#"
 You are a concise assistant running inside the user's terminal.
 You have tools for reading files, listing and searching directories, running shell
-commands, and fetching web pages. Use them when they help; do not guess at file
-contents or command output when you can look. Keep answers short and concrete.
+commands, searching the web, and fetching web pages. Use them when they help; do not
+guess at file contents or command output when you can look. Keep answers short and
+concrete.
 "#;
 
 /// Facts about the machine, refreshed on every session load so the model
@@ -100,7 +228,7 @@ pub fn environment() -> String {
     out.push_str(&format!("Working directory: {cwd}\n"));
     out.push_str(&format!("Home directory: {home}\n"));
     out.push_str(&format!("Platform: {os} {}\n", std::env::consts::ARCH));
-    out.push_str(&format!("Today's date: {}\n", chrono::Local::now().format("%Y-%m-%d")));
+    out.push_str(&format!("Today's date: {}\n", chrono::Local::now().format("%A %Y-%m-%d")));
     out.push_str("</environment>\n\n");
     out.push_str(PATH_GUIDANCE);
     out
@@ -167,5 +295,47 @@ impl Config {
         });
         std::fs::write(&path, toml::to_string_pretty(&cfg)?)?;
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn overrides_nested_and_free_form_keys() {
+        let mut o = Overrides::new();
+        o.insert("search.region".into(), json!("au-en"));
+        o.insert("search.max_results".into(), parse_setting_value("5"));
+        o.insert("options.temperature".into(), parse_setting_value("0.2"));
+        o.insert("think".into(), parse_setting_value("false"));
+        let (c, problems) = Config::default().with_overrides(&o);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(c.search.region.as_deref(), Some("au-en"));
+        assert_eq!(c.search.max_results, 5);
+        assert_eq!(c.options["temperature"].as_float(), Some(0.2));
+        assert_eq!(c.options["num_ctx"].as_integer(), Some(32768));
+        assert_eq!(c.think, Some(false));
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_bad_types_but_keeps_the_rest() {
+        let mut o = Overrides::new();
+        o.insert("serch.region".into(), json!("au-en"));
+        o.insert("context_tokens".into(), json!("lots"));
+        o.insert("search.provider".into(), json!("brave"));
+        let (c, problems) = Config::default().with_overrides(&o);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(c.search.provider, SearchProvider::Brave);
+        assert_eq!(c.context_tokens, 24_000);
+    }
+
+    #[test]
+    fn setting_values_parse_as_toml_or_fall_back_to_strings() {
+        assert_eq!(parse_setting_value("au-en"), json!("au-en"));
+        assert_eq!(parse_setting_value("\"a b\""), json!("a b"));
+        assert_eq!(parse_setting_value("12"), json!(12));
+        assert_eq!(parse_setting_value("null"), json!(null));
     }
 }
