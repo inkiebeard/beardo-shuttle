@@ -2,19 +2,21 @@
 //! as the terminal, drawn with egui in a terminal-like style.
 //!
 //! The agent runs on the tokio runtime in a worker task that owns the
-//! session. The window reads the agent's events each frame, sends prompts
-//! to the worker, and answers tool approvals through the event's channel.
+//! shell (agent, session and settings). The window reads the agent's events
+//! each frame, sends prompts and slash commands to the worker, and answers
+//! tool approvals through the event's channel.
 
-use crate::agent::Agent;
 use crate::events::Event;
 use crate::markdown::parse::{LineKind, Parser, Piece, Style, Table, Word};
 use crate::ollama::Role;
 use crate::session::Session;
+use crate::shell::{Lines, Outcome, Setting, Shell, Tone};
 use anyhow::Result;
 use eframe::egui::{
     self, text::LayoutJob, Color32, FontId, Frame, Key, Label, Modifiers, RichText, ScrollArea, Stroke,
     TextFormat, TextStyle, TextWrapMode,
 };
+use std::collections::HashMap;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -26,34 +28,34 @@ const HEADING_COLOR: Color32 = Color32::from_rgb(200, 140, 220);
 
 /// Open the window and run until it is closed. Must be called from within
 /// the multi-threaded tokio runtime; blocks the calling thread.
-pub fn run(agent: Agent, session: Session, events: mpsc::UnboundedReceiver<Event>) -> Result<()> {
-    let title = format!("shuttle · {}", session.name);
+pub fn run(shell: Shell, events: mpsc::UnboundedReceiver<Event>) -> Result<()> {
+    let title = format!("shuttle · {}", shell.session.name);
     let app_state = State {
-        entries: transcript_from(&session),
-        input: String::new(),
-        busy: None,
-        status: "",
-        model: agent.config.model.clone(),
-        session: session.name.clone(),
-        show_thinking: agent.config.show_thinking,
+        entries: transcript_from(&shell.session),
+        show_thinking: shell.agent.config.show_thinking,
+        snapshot: Snapshot::of(&shell),
         focus_input: true,
+        show_sessions: true,
+        ..Default::default()
     };
     let runtime = tokio::runtime::Handle::current();
     let (requests, request_rx) = mpsc::unbounded_channel();
     let (cancel, cancel_rx) = mpsc::unbounded_channel();
-    let (done_tx, done) = std_mpsc::channel();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title(&title).with_inner_size([960.0, 720.0]),
-        ..Default::default()
-    };
+    let (updates_tx, updates) = std_mpsc::channel();
+    let mut viewport = egui::ViewportBuilder::default().with_title(&title).with_inner_size([960.0, 720.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     tokio::task::block_in_place(|| {
         eframe::run_native(
             &title,
             options,
             Box::new(move |cc| {
                 set_style(&cc.egui_ctx);
-                runtime.spawn(worker(agent, session, request_rx, cancel_rx, done_tx, cc.egui_ctx.clone()));
-                Ok(Box::new(App { state: app_state, events, done, requests, cancel }))
+                runtime.spawn(worker(shell, request_rx, cancel_rx, updates_tx, cc.egui_ctx.clone()));
+                let _ = requests.send(Request::ListModels);
+                Ok(Box::new(App { state: app_state, events, updates, requests, cancel }))
             }),
         )
     })
@@ -61,49 +63,133 @@ pub fn run(agent: Agent, session: Session, events: mpsc::UnboundedReceiver<Event
 }
 
 // ---------------------------------------------------------------------------
-// Worker: owns the agent and session, runs one request at a time.
+// Worker: owns the shell, runs one request at a time.
 
 enum Request {
     Prompt(String),
-    Clear,
+    /// A slash command, without its `/`. Quiet ones come from the panels:
+    /// their output is shown only if it is an error.
+    Command { cmd: String, quiet: bool },
+    /// Refresh the installed-model list for the picker.
+    ListModels,
+}
+
+/// What the worker sends back.
+enum Update {
+    /// A prompt or command finished.
+    Done(Done),
+    /// The shell's state, after every request.
+    Snapshot(Snapshot),
+    Models(Result<Vec<ModelRow>, String>),
 }
 
 enum Done {
-    Turn(Option<String>),
+    /// A turn or /compact finished: its error, if any, and a warning about
+    /// the context window if there is one to give.
+    Turn { error: Option<String>, warning: Option<String> },
     Cancelled,
+    Output { lines: Lines, quiet: bool },
     Cleared,
+    /// Another session is open: its transcript so far, and notes.
+    Opened { entries: Vec<Entry>, notes: Lines },
+    Quit,
+}
+
+/// What the window mirrors of the shell.
+#[derive(Default)]
+struct Snapshot {
+    model: String,
+    session: String,
+    show_thinking: bool,
+    settings: Vec<Setting>,
+    /// Saved sessions, most recent first, with when each was last used.
+    sessions: Vec<(String, String)>,
+}
+
+impl Snapshot {
+    fn of(shell: &Shell) -> Self {
+        let mut sessions: Vec<_> = Session::list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, updated)| (updated, name))
+            .collect();
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.0));
+        Self {
+            model: shell.agent.config.model.clone(),
+            session: shell.session.name.clone(),
+            show_thinking: shell.agent.config.show_thinking,
+            settings: shell.settings(),
+            sessions: sessions.into_iter().map(|(t, n)| (n, t.with_timezone(&chrono::Local).format("%b %d %H:%M").to_string())).collect(),
+        }
+    }
+}
+
+struct ModelRow {
+    name: String,
+    size: String,
+    capabilities: String,
 }
 
 async fn worker(
-    agent: Agent,
-    mut session: Session,
+    mut shell: Shell,
     mut requests: mpsc::UnboundedReceiver<Request>,
     mut cancel: mpsc::UnboundedReceiver<()>,
-    done: std_mpsc::Sender<Done>,
+    updates: std_mpsc::Sender<Update>,
     ctx: egui::Context,
 ) {
     while let Some(request) = requests.recv().await {
-        let outcome = match request {
+        // A Stop pressed after the last request ended is stale.
+        while cancel.try_recv().is_ok() {}
+        let done = match request {
+            Request::ListModels => {
+                let models = shell.agent.client.list_cards().await.map_err(|e| format!("{e:#}")).map(|cards| {
+                    cards
+                        .into_iter()
+                        .map(|c| ModelRow {
+                            capabilities: c.notable_capabilities().join(", "),
+                            size: c.details.parameter_size.clone(),
+                            name: c.name,
+                        })
+                        .collect()
+                });
+                let _ = updates.send(Update::Models(models));
+                ctx.request_repaint();
+                continue;
+            }
             Request::Prompt(text) => {
-                // A Stop pressed after the last turn ended is stale.
-                while cancel.try_recv().is_ok() {}
-                tokio::select! {
-                    res = agent.turn(&mut session, &text) => Done::Turn(res.err().map(|e| format!("{e:#}"))),
-                    _ = cancel.recv() => Done::Cancelled,
-                }
+                let result = tokio::select! {
+                    res = shell.agent.turn(&mut shell.session, &text) => Some(res),
+                    _ = cancel.recv() => None,
+                };
+                finished(&mut shell, result).await
             }
-            Request::Clear => {
-                session.clear();
-                match session.save() {
-                    Ok(()) => Done::Cleared,
-                    Err(e) => Done::Turn(Some(format!("{e:#}"))),
+            Request::Command { cmd, quiet } => match shell.command(&cmd).await {
+                Outcome::Show(lines) => Done::Output { lines, quiet },
+                Outcome::Cleared => Done::Cleared,
+                Outcome::Opened(notes) => Done::Opened { entries: transcript_from(&shell.session), notes },
+                Outcome::Quit => Done::Quit,
+                Outcome::Compact => {
+                    let result = tokio::select! {
+                        res = shell.agent.compact(&mut shell.session) => Some(res),
+                        _ = cancel.recv() => None,
+                    };
+                    finished(&mut shell, result).await
                 }
-            }
+            },
         };
-        if done.send(outcome).is_err() {
+        let sent = updates.send(Update::Done(done)).and_then(|_| updates.send(Update::Snapshot(Snapshot::of(&shell))));
+        if sent.is_err() {
             break;
         }
         ctx.request_repaint();
+    }
+}
+
+async fn finished(shell: &mut Shell, result: Option<Result<()>>) -> Done {
+    match result {
+        None => Done::Cancelled,
+        Some(Err(e)) => Done::Turn { error: Some(format!("{e:#}")), warning: None },
+        Some(Ok(())) => Done::Turn { error: None, warning: shell.context_warning().await },
     }
 }
 
@@ -112,6 +198,8 @@ async fn worker(
 
 enum Entry {
     User(String),
+    /// Output of a slash command.
+    Output(Lines),
     Reply(Reply),
     Tool(ToolEntry),
     Notice(String),
@@ -257,22 +345,37 @@ fn transcript_from(session: &Session) -> Vec<Entry> {
 // ---------------------------------------------------------------------------
 // The window.
 
+#[derive(Default)]
 struct State {
     entries: Vec<Entry>,
     input: String,
-    /// A turn is running, since when.
+    /// A request is running, since when.
     busy: Option<Instant>,
     status: &'static str,
-    model: String,
-    session: String,
+    /// Display only: whether thinking sections start open.
     show_thinking: bool,
+    snapshot: Snapshot,
+    models: Option<Result<Vec<ModelRow>, String>>,
     focus_input: bool,
+    /// /quit was run; close the window.
+    quit: bool,
+    show_sessions: bool,
+    show_settings: bool,
+    new_session: String,
+    /// A session the user asked to delete, awaiting confirmation.
+    confirm_forget: Option<String>,
+    /// Text being typed into settings fields, by key.
+    edits: HashMap<String, String>,
+    /// The settings field that has focus, kept across snapshots.
+    editing: Option<String>,
+    custom_key: String,
+    custom_value: String,
 }
 
 struct App {
     state: State,
     events: mpsc::UnboundedReceiver<Event>,
-    done: std_mpsc::Receiver<Done>,
+    updates: std_mpsc::Receiver<Update>,
     requests: mpsc::UnboundedSender<Request>,
     cancel: mpsc::UnboundedSender<()>,
 }
@@ -284,8 +387,31 @@ impl App {
         while let Ok(event) = self.events.try_recv() {
             self.state.on_event(event);
         }
-        while let Ok(done) = self.done.try_recv() {
-            self.state.on_done(done);
+        while let Ok(update) = self.updates.try_recv() {
+            match update {
+                Update::Done(done) => self.state.on_done(done),
+                Update::Snapshot(snapshot) => {
+                    // Fields not being typed in pick up the new values.
+                    let editing = self.state.editing.clone();
+                    self.state.edits.retain(|k, _| Some(k) == editing.as_ref());
+                    // /thinking changed the setting: follow it.
+                    if snapshot.show_thinking != self.state.snapshot.show_thinking {
+                        self.state.show_thinking = snapshot.show_thinking;
+                    }
+                    self.state.snapshot = snapshot;
+                }
+                Update::Models(models) => self.state.models = Some(models),
+            }
+        }
+    }
+
+    /// Run a command for the panels: shown in the transcript only if it
+    /// fails.
+    fn quiet(&mut self, cmd: String) {
+        if self.state.busy.is_none() {
+            self.state.busy = Some(Instant::now());
+            self.state.status = "working";
+            let _ = self.requests.send(Request::Command { cmd, quiet: true });
         }
     }
 
@@ -296,14 +422,18 @@ impl App {
         }
         self.state.input.clear();
         self.state.focus_input = true;
-        if text == "/clear" {
-            let _ = self.requests.send(Request::Clear);
-            return;
-        }
         self.state.entries.push(Entry::User(text.clone()));
         self.state.busy = Some(Instant::now());
-        self.state.status = "waiting for model";
-        let _ = self.requests.send(Request::Prompt(text));
+        match text.strip_prefix('/') {
+            Some(cmd) => {
+                self.state.status = "working";
+                let _ = self.requests.send(Request::Command { cmd: cmd.to_string(), quiet: false });
+            }
+            None => {
+                self.state.status = "waiting for model";
+                let _ = self.requests.send(Request::Prompt(text));
+            }
+        }
     }
 }
 
@@ -375,10 +505,28 @@ impl State {
             }
         }
         match done {
-            Done::Turn(None) => {}
-            Done::Turn(Some(e)) => self.entries.push(Entry::Error(e)),
+            Done::Turn { error, warning } => {
+                self.entries.extend(error.map(Entry::Error));
+                self.entries.extend(warning.map(Entry::Notice));
+            }
             Done::Cancelled => self.entries.push(Entry::Notice("[cancelled]".into())),
-            Done::Cleared => self.entries.clear(),
+            Done::Output { lines, quiet } => {
+                if !quiet || lines.iter().any(|(tone, _)| *tone == Tone::Error) {
+                    self.entries.push(Entry::Output(lines));
+                }
+            }
+            Done::Cleared => {
+                self.entries.clear();
+                self.entries.push(Entry::Notice("cleared".into()));
+            }
+            Done::Opened { entries, notes } => {
+                self.entries = entries;
+                if !notes.is_empty() {
+                    self.entries.push(Entry::Output(notes));
+                }
+                self.focus_input = true;
+            }
+            Done::Quit => self.quit = true,
         }
     }
 }
@@ -386,6 +534,9 @@ impl State {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.pump();
+        if self.state.quit {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if self.state.busy.is_some() {
             // Agent events do not wake the window, so poll while a turn runs.
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -393,8 +544,16 @@ impl eframe::App for App {
                 let _ = self.cancel.send(());
             }
         }
+        let title = format!("shuttle · {}", self.state.snapshot.session);
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title));
         egui::Panel::top("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::bottom("input").show(ui, |ui| self.input_bar(ui));
+        if self.state.show_sessions {
+            egui::Panel::left("sessions").default_size(200.0).size_range(140.0..=360.0).show(ui, |ui| self.sessions_panel(ui));
+        }
+        if self.state.show_settings {
+            egui::Panel::right("settings").default_size(340.0).size_range(240.0..=560.0).show(ui, |ui| self.settings_panel(ui));
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
                 draw_transcript(ui, &mut self.state);
@@ -406,12 +565,16 @@ impl eframe::App for App {
 impl App {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            ui.toggle_value(&mut self.state.show_sessions, "☰").on_hover_text("Sessions");
             ui.label(RichText::new("shuttle").strong());
-            ui.label(RichText::new(format!("· {} · session `{}`", self.state.model, self.state.session)).weak());
+            ui.label(RichText::new(format!("· {} ·", self.state.snapshot.session)).weak());
+            self.model_picker(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let idle = self.state.busy.is_none();
-                if ui.add_enabled(idle, egui::Button::new("Clear")).on_hover_text("Wipe this session's history").clicked() {
-                    let _ = self.requests.send(Request::Clear);
+                ui.toggle_value(&mut self.state.show_settings, "⚙").on_hover_text("Settings for this session");
+                if ui.add_enabled(idle, egui::Button::new("Clear")).on_hover_text("Wipe this session's history (/clear)").clicked() {
+                    self.state.input = "/clear".into();
+                    self.send();
                 }
                 ui.checkbox(&mut self.state.show_thinking, "show thinking");
                 if let Some(since) = self.state.busy {
@@ -420,6 +583,172 @@ impl App {
                 }
             });
         });
+    }
+
+    fn model_picker(&mut self, ui: &mut egui::Ui) {
+        let current = self.state.snapshot.model.clone();
+        let mut chosen = None;
+        let mut refresh = false;
+        ui.add_enabled_ui(self.state.busy.is_none(), |ui| {
+            egui::ComboBox::from_id_salt("model")
+                .selected_text(RichText::new(&current).color(USER_COLOR))
+                .height(420.0)
+                .show_ui(ui, |ui| match &self.state.models {
+                    None => {
+                        ui.label(RichText::new("loading…").weak());
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(e.as_str()).color(ui.visuals().error_fg_color));
+                        refresh = ui.button("retry").clicked();
+                    }
+                    Some(Ok(models)) => {
+                        for m in models {
+                            let selected = crate::ollama::same_model(&m.name, &current);
+                            let text = format!("{}  {}", m.name, m.size);
+                            let hover = if m.capabilities.is_empty() { "no notable capabilities".to_string() } else { m.capabilities.clone() };
+                            if ui.selectable_label(selected, text).on_hover_text(hover).clicked() && !selected {
+                                chosen = Some(m.name.clone());
+                            }
+                        }
+                        ui.separator();
+                        refresh = ui.button("↻ refresh list").clicked();
+                    }
+                });
+        });
+        if refresh {
+            self.state.models = None;
+            let _ = self.requests.send(Request::ListModels);
+        }
+        if let Some(name) = chosen {
+            self.state.input = format!("/model {name}");
+            self.send();
+        }
+    }
+
+    fn sessions_panel(&mut self, ui: &mut egui::Ui) {
+        let idle = self.state.busy.is_none();
+        ui.add_space(4.0);
+        ui.label(RichText::new("Sessions").strong());
+        ui.add_enabled_ui(idle, |ui| {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.state.new_session)
+                    .hint_text("new session name, Enter")
+                    .desired_width(f32::INFINITY),
+            );
+            let name = self.state.new_session.trim().to_string();
+            if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !name.is_empty() {
+                self.state.new_session.clear();
+                self.quiet(format!("session {name}"));
+            }
+        });
+        ui.add_space(4.0);
+        if let Some(name) = self.state.confirm_forget.clone() {
+            Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
+                ui.label(format!("Delete `{name}`? This can't be undone."));
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        self.state.confirm_forget = None;
+                        self.state.input = format!("/forget {name}");
+                        self.send();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.state.confirm_forget = None;
+                    }
+                });
+            });
+        }
+        ui.separator();
+        let mut open = None;
+        let mut forget = None;
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for (name, updated) in &self.state.snapshot.sessions {
+                let current = *name == self.state.snapshot.session;
+                let response = ui
+                    .add_enabled(idle || current, egui::Button::selectable(current, name.as_str()))
+                    .on_hover_text(format!("last used {updated}"));
+                if response.clicked() && !current {
+                    open = Some(name.clone());
+                }
+                response.context_menu(|ui| {
+                    if ui.add_enabled(!current && idle, egui::Button::new("Delete…")).clicked() {
+                        forget = Some(name.clone());
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some(name) = open {
+            self.quiet(format!("session {name}"));
+        }
+        if forget.is_some() {
+            self.state.confirm_forget = forget;
+        }
+    }
+
+    fn settings_panel(&mut self, ui: &mut egui::Ui) {
+        let idle = self.state.busy.is_none();
+        ui.add_space(4.0);
+        ui.label(RichText::new("Settings").strong());
+        ui.label(RichText::new("Changes apply to this session only. Bold ones differ from the config file.").small().weak());
+        ui.separator();
+        let mut commands = vec![];
+        let mut focused = None;
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.add_enabled_ui(idle, |ui| {
+                egui::Grid::new("settings").num_columns(3).spacing([8.0, 6.0]).striped(true).show(ui, |ui| {
+                    for setting in &self.state.snapshot.settings {
+                        let key = setting.key.as_str();
+                        let label = RichText::new(key).monospace();
+                        ui.label(if setting.overridden { label.strong().color(USER_COLOR) } else { label.weak() });
+                        match &setting.value {
+                            serde_json::Value::Bool(on) => {
+                                let mut on = *on;
+                                if ui.checkbox(&mut on, "").changed() {
+                                    commands.push(format!("set {key} {on}"));
+                                }
+                            }
+                            value => {
+                                let text = self.state.edits.entry(key.to_string()).or_insert_with(|| show_value(value));
+                                let response = ui.add(egui::TextEdit::singleline(text).desired_width(150.0).hint_text("default"));
+                                if response.has_focus() {
+                                    focused = Some(key.to_string());
+                                }
+                                if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    let raw = text.trim();
+                                    commands.push(format!("set {key} {}", if raw.is_empty() { "null" } else { raw }));
+                                }
+                            }
+                        }
+                        if setting.overridden {
+                            if ui.small_button("reset").on_hover_text("Back to the config value").clicked() {
+                                commands.push(format!("unset {key}"));
+                            }
+                        } else {
+                            ui.label("");
+                        }
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Add a setting, e.g. options.temperature").small().weak());
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.state.custom_key).hint_text("key").desired_width(150.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.state.custom_value).hint_text("value").desired_width(80.0));
+                    let key = self.state.custom_key.trim().to_string();
+                    let value = self.state.custom_value.trim().to_string();
+                    if ui.add_enabled(!key.is_empty() && !value.is_empty(), egui::Button::new("Set")).clicked() {
+                        commands.push(format!("set {key} {value}"));
+                        self.state.custom_key.clear();
+                        self.state.custom_value.clear();
+                    }
+                });
+            });
+        });
+        ui.label(RichText::new("Text fields apply on Enter.").small().weak());
+        self.state.editing = focused;
+        if let Some(cmd) = commands.into_iter().next() {
+            self.quiet(cmd);
+        }
     }
 
     fn input_bar(&mut self, ui: &mut egui::Ui) {
@@ -436,7 +765,7 @@ impl App {
                 .id(id)
                 .desired_rows(2)
                 .desired_width(width)
-                .hint_text(if busy { "working… (Esc to stop)" } else { "Message · Enter to send · Shift+Enter for a newline" });
+                .hint_text(if busy { "working… (Esc to stop)" } else { "Message or /command · Enter to send · Shift+Enter for a newline" });
             let response = ui.add(edit);
             if self.state.focus_input {
                 response.request_focus();
@@ -487,6 +816,7 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
                     ui.add(Label::new(RichText::new(text.as_str()).color(USER_COLOR)).wrap_mode(TextWrapMode::Wrap));
                 });
             }
+            Entry::Output(lines) => draw_output(ui, lines),
             Entry::Reply(reply) => draw_reply(ui, i, reply, show_thinking),
             Entry::Tool(tool) => draw_tool(ui, i, tool),
             Entry::Notice(text) => {
@@ -496,6 +826,29 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
                 ui.label(RichText::new(format!("error: {text}")).color(ui.visuals().error_fg_color));
             }
         }
+    }
+}
+
+/// A setting's value as it reads in a text field: strings bare, nothing for
+/// unset.
+fn show_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn draw_output(ui: &mut egui::Ui, lines: &Lines) {
+    for (tone, text) in lines {
+        let text = RichText::new(text.as_str()).monospace();
+        let text = match tone {
+            Tone::Normal => text,
+            Tone::Dim => text.weak(),
+            Tone::Accent => text.color(USER_COLOR).strong(),
+            Tone::Error => text.color(ui.visuals().error_fg_color),
+        };
+        ui.add(Label::new(text).wrap_mode(TextWrapMode::Wrap));
     }
 }
 

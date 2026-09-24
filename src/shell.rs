@@ -1,0 +1,365 @@
+//! What every front end shares beyond the agent itself: the session's
+//! settings layered over the config, and the slash commands. Commands hand
+//! back lines of text for the front end to show rather than printing them.
+
+use crate::agent::Agent;
+use crate::config::{self, Config, Overrides};
+use crate::ollama::{same_model, Client};
+use crate::session::Session;
+use crate::tools::{self, Registry};
+use anyhow::Result;
+use std::time::Duration;
+
+pub const HELP: &str = "\
+/help              this message
+/clear             wipe this session's history
+/compact           summarise history into one turn to free context
+/model             show the current model's card
+/model --list      list installed models and their capabilities
+/model <name>      switch model
+/tools             list registered tools
+/config            show the settings in effect
+/set               list this session's settings
+/set <key> <val>   override a config key for this session, e.g.
+                   /set search.region au-en   /set options.temperature 0.2
+/unset <key>       revert a key to the config value
+/thinking          toggle display of the model's thinking (session setting)
+/think on|off      enable/disable the model's thinking phase (session setting)
+/sessions          list saved sessions
+/session <name>    switch to a session, creating it if new
+/forget <name>     delete a saved session
+/quit              exit";
+
+/// How a line of command output should look.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tone {
+    Normal,
+    Dim,
+    Accent,
+    Error,
+}
+
+pub type Lines = Vec<(Tone, String)>;
+
+fn say(tone: Tone, text: impl Into<String>) -> Lines {
+    vec![(tone, text.into())]
+}
+
+/// One setting in effect, by dotted key, as a settings panel shows it.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Setting {
+    pub key: String,
+    pub value: serde_json::Value,
+    /// This session sets it, rather than the config file.
+    pub overridden: bool,
+}
+
+pub enum Outcome {
+    Show(Lines),
+    /// The history was wiped.
+    Cleared,
+    /// Another session is now open; notes about the switch.
+    Opened(Lines),
+    /// Summarise the history. The front end runs `agent.compact`, since the
+    /// summary streams through events like a reply.
+    Compact,
+    Quit,
+}
+
+pub struct Shell {
+    pub agent: Agent,
+    pub session: Session,
+    /// The config file plus -m: what session settings are layered over.
+    base: Config,
+    /// Launch flags, layered last. A /set of the same key replaces one.
+    cli_settings: Overrides,
+    no_tools: bool,
+    /// Whether the loaded context window has been compared with our budget
+    /// since the model or its settings last changed.
+    context_checked: bool,
+}
+
+pub fn build_registry(config: &Config) -> Result<Registry> {
+    let mut registry = Registry::builtin(std::env::current_dir()?, config.search.clone());
+    for spec in config.tools.clone() {
+        registry.register(Box::new(tools::external::ExternalTool::new(spec)));
+    }
+    Ok(registry)
+}
+
+impl Shell {
+    pub fn new(agent: Agent, session: Session, base: Config, cli_settings: Overrides, no_tools: bool) -> Self {
+        Self { agent, session, base, cli_settings, no_tools, context_checked: false }
+    }
+
+    /// Keep the model this session remembers unless Ollama no longer has
+    /// it, in which case fall back to the configured default and say so. If
+    /// Ollama can't be reached at all, keep it rather than forget it over
+    /// what may be a momentary outage.
+    pub async fn resolve_model(&mut self) -> Option<String> {
+        let remembered = self.session.model.clone();
+        let default = self.base.model.clone();
+        let mut note = None;
+        if !same_model(&remembered, &default) {
+            let client = &self.agent.client;
+            if client.show(&remembered).await.is_err() && client.list_models().await.is_ok() {
+                note = Some(format!("session's model `{remembered}` is unavailable; using {default}"));
+                self.session.model = default;
+            }
+        }
+        self.agent.config.model = self.session.model.clone();
+        note
+    }
+
+    /// Switch to another session, creating it if new: save this one, load
+    /// that one and layer its settings. Returns anything worth telling the
+    /// user about the switch.
+    pub async fn open_session(&mut self, name: &str) -> Result<Lines> {
+        let session = Session::load_or_new(name, &self.base.model, &self.base.system_prompt)?;
+        self.session.save()?;
+        self.session = session;
+        let mut notes = Lines::new();
+        notes.extend(self.resolve_model().await.map(|n| (Tone::Dim, n)));
+        for problem in self.apply_settings()? {
+            notes.push((Tone::Dim, format!("ignoring session setting {problem}")));
+        }
+        self.context_checked = false;
+        Ok(notes)
+    }
+
+    /// Delete a saved session other than the open one.
+    fn delete_session(&self, name: &str) -> Result<()> {
+        if name == self.session.name {
+            anyhow::bail!("can't delete the open session; switch to another first");
+        }
+        Session::delete(name)
+    }
+
+    /// Every setting in effect as dotted keys, except the model (which has
+    /// /model) and the external tool list.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn settings(&self) -> Vec<Setting> {
+        let mut flat = vec![];
+        if let Ok(tree) = serde_json::to_value(&self.agent.config) {
+            flatten("", &tree, &mut flat);
+        }
+        flat.into_iter()
+            .filter(|(key, _)| key != "model" && key != "tools")
+            .map(|(key, value)| Setting { overridden: self.session.settings.contains_key(&key), key, value })
+            .collect()
+    }
+
+    /// Rebuild the effective config: the config file, then this session's
+    /// settings, then launch flags. Returns the session settings that no
+    /// longer apply, which are skipped.
+    pub fn apply_settings(&mut self) -> Result<Vec<String>> {
+        let (config, problems) = self.base.with_overrides(&self.session.settings);
+        let (mut config, _) = config.with_overrides(&self.cli_settings);
+        config.model = self.session.model.clone();
+        self.session.refresh_system(&config.system_prompt);
+        if !self.no_tools {
+            self.agent.registry = build_registry(&config)?;
+        }
+        if config.host != self.agent.config.host || config.idle_timeout_secs != self.agent.config.idle_timeout_secs {
+            self.agent.client = Client::new(&config.host, Duration::from_secs(config.idle_timeout_secs));
+        }
+        self.agent.config = config;
+        Ok(problems)
+    }
+
+    /// Set (Some) or clear (None) one session setting and apply it now.
+    fn change_setting(&mut self, key: &str, value: Option<serde_json::Value>) -> Result<()> {
+        if key == "model" {
+            anyhow::bail!("use /model to switch models");
+        }
+        match value {
+            Some(value) => {
+                self.agent.config.with_setting(key, &value)?;
+                self.session.settings.insert(key.to_string(), value);
+            }
+            None if self.session.settings.remove(key).is_none() => {
+                anyhow::bail!("`{key}` is not set in this session");
+            }
+            None => {}
+        }
+        // A choice made now beats the flag the shuttle was launched with.
+        self.cli_settings.remove(key);
+        self.apply_settings()?;
+        self.session.save()?;
+        // num_ctx or the host may have changed.
+        self.context_checked = false;
+        Ok(())
+    }
+
+    /// Once per model or settings change, after a turn: a warning if our
+    /// history budget overruns the window Ollama actually loaded, which it
+    /// would silently truncate.
+    pub async fn context_warning(&mut self) -> Option<String> {
+        if self.context_checked {
+            return None;
+        }
+        self.context_checked = true;
+        let agent = &self.agent;
+        let running = agent.client.running().await.ok()?;
+        let loaded = running.into_iter().find(|r| same_model(&r.name, &agent.config.model))?.context_length?;
+        let budget = agent.config.context_tokens as u64;
+        if budget <= loaded {
+            return None;
+        }
+        let remedy = match agent.config.requested_num_ctx() {
+            Some(n) => format!("raise num_ctx (currently {n}) or lower context_tokens"),
+            None => "set num_ctx under [options] in config, or lower context_tokens".to_string(),
+        };
+        Some(format!(
+            "note: history budget is {budget} tokens but {} loaded a {loaded}-token window, \
+             so Ollama will truncate. To fix, {remedy}.",
+            agent.config.model
+        ))
+    }
+
+    /// Run a slash command (without its `/`). Failures come back as error
+    /// lines, so a bad command never ends the session.
+    pub async fn command(&mut self, cmd: &str) -> Outcome {
+        let mut parts = cmd.trim().splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("");
+        let arg = parts.next().map(str::trim).filter(|a| !a.is_empty());
+        match self.run_command(name, arg).await {
+            Ok(outcome) => outcome,
+            Err(e) => Outcome::Show(say(Tone::Error, format!("error: {e:#}"))),
+        }
+    }
+
+    async fn run_command(&mut self, name: &str, arg: Option<&str>) -> Result<Outcome> {
+        let lines = match (name, arg) {
+            ("quit" | "exit" | "q", _) => return Ok(Outcome::Quit),
+            ("compact", _) => return Ok(Outcome::Compact),
+            ("clear", _) => {
+                self.session.clear();
+                self.session.save()?;
+                return Ok(Outcome::Cleared);
+            }
+            ("help", _) => say(Tone::Normal, HELP),
+            ("model", None) => model_card(&self.agent.client, &self.agent.config.model).await?,
+            ("model", Some("--list" | "-l" | "list")) => model_list(&self.agent.client, &self.agent.config.model).await?,
+            ("model", Some(name)) => match self.agent.client.show(name).await {
+                Ok(card) => {
+                    let mut lines = Lines::new();
+                    if !card.supports_tools() && !self.agent.registry.names().is_empty() {
+                        lines.push((Tone::Dim, "note: this model does not advertise tool support".into()));
+                    }
+                    self.agent.config.model = name.to_string();
+                    self.session.model = name.to_string();
+                    self.session.save()?;
+                    // A different model loads with its own window.
+                    self.context_checked = false;
+                    lines.push((Tone::Normal, format!("model: {name}")));
+                    lines
+                }
+                Err(e) => say(Tone::Error, format!("cannot switch: {e:#}")),
+            },
+            ("config", _) => say(Tone::Normal, toml::to_string_pretty(&self.agent.config)?.trim_end()),
+            ("set", None) if self.session.settings.is_empty() => say(Tone::Dim, "no session settings; /set <key> <value>"),
+            ("set", None) => self.session.settings.iter().map(|(k, v)| (Tone::Normal, format!("{k} = {v}"))).collect(),
+            ("set", Some(arg)) => match arg.split_once(char::is_whitespace) {
+                None => say(Tone::Error, "usage: /set <key> <value>"),
+                Some((key, raw)) => match self.change_setting(key, Some(config::parse_setting_value(raw.trim()))) {
+                    Ok(()) => say(Tone::Normal, format!("{key} = {} (this session)", self.session.settings[key])),
+                    Err(e) => say(Tone::Error, format!("cannot set: {e:#}")),
+                },
+            },
+            ("unset", None) => say(Tone::Error, "usage: /unset <key>"),
+            ("unset", Some(key)) => match self.change_setting(key, None) {
+                Ok(()) => say(Tone::Normal, format!("{key} reverted to the config value")),
+                Err(e) => say(Tone::Error, format!("cannot unset: {e:#}")),
+            },
+            ("tools", _) => say(Tone::Normal, self.agent.registry.names().join("\n")),
+            ("thinking", _) => {
+                let on = !self.agent.config.show_thinking;
+                self.change_setting("show_thinking", Some(on.into()))?;
+                say(Tone::Normal, format!("show thinking: {}", if on { "on" } else { "off" }))
+            }
+            ("think", Some(v @ ("on" | "off"))) => {
+                self.change_setting("think", Some((v == "on").into()))?;
+                say(Tone::Normal, format!("thinking {}", if v == "on" { "enabled" } else { "disabled" }))
+            }
+            ("think", _) => {
+                let state = match self.agent.config.think {
+                    Some(false) => "off",
+                    Some(true) => "on",
+                    None => "model default",
+                };
+                say(Tone::Normal, format!("thinking: {state}"))
+            }
+            ("session", None) => say(Tone::Normal, format!("session: {}", self.session.name)),
+            ("session", Some(name)) => return Ok(Outcome::Opened(self.open_session(name).await?)),
+            ("forget", None) => say(Tone::Error, "usage: /forget <name>"),
+            ("forget", Some(name)) => {
+                self.delete_session(name)?;
+                say(Tone::Normal, format!("forgot session `{name}`"))
+            }
+            ("sessions", _) => Session::list()?
+                .into_iter()
+                .map(|(n, t)| (Tone::Normal, format!("{n:<24} {}", t.format("%Y-%m-%d %H:%M"))))
+                .collect(),
+            _ => say(Tone::Error, format!("unknown command /{name}; /help lists them")),
+        };
+        Ok(Outcome::Show(lines))
+    }
+}
+
+/// A model's details, and the window it is loaded with if it is resident.
+async fn model_card(client: &Client, model: &str) -> Result<Lines> {
+    let card = client.show(model).await?;
+    let mut lines = say(Tone::Accent, model);
+    let mut row = |k: &str, v: String| lines.push((Tone::Normal, format!("  {k:<16} {v}")));
+    row("family", card.details.family.clone());
+    row("parameters", card.details.parameter_size.clone());
+    row("quantization", card.details.quantization_level.clone());
+    row("format", card.details.format.clone());
+    if let Some(max) = card.max_context() {
+        row("max context", max.to_string());
+    }
+    let caps = card.notable_capabilities();
+    row("capabilities", if caps.is_empty() { "-".into() } else { caps.join(", ") });
+    let defaults = card.default_params();
+    if !defaults.is_empty() {
+        row("model defaults", defaults.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "));
+    }
+    if let Some(rm) = client.running().await.ok().and_then(|r| r.into_iter().find(|r| same_model(&r.name, model))) {
+        if let Some(ctx) = rm.context_length {
+            row("loaded context", format!("{ctx} (resident now)"));
+        }
+    }
+    Ok(lines)
+}
+
+/// Every installed model with its capabilities; `*` marks the current one.
+pub async fn model_list(client: &Client, current: &str) -> Result<Lines> {
+    Ok(client
+        .list_cards()
+        .await?
+        .into_iter()
+        .map(|card| {
+            let current = same_model(&card.name, current);
+            let caps = card.notable_capabilities();
+            let caps = if caps.is_empty() { "-".to_string() } else { caps.join(", ") };
+            let marker = if current { "*" } else { " " };
+            let line = format!("{marker} {:<52} {:>7}  {caps}", card.name, card.details.parameter_size);
+            (if current { Tone::Accent } else { Tone::Normal }, line)
+        })
+        .collect())
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn flatten(prefix: &str, value: &serde_json::Value, out: &mut Vec<(String, serde_json::Value)>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                flatten(&key, v, out);
+            }
+        }
+        _ => out.push((prefix.to_string(), value.clone())),
+    }
+}
