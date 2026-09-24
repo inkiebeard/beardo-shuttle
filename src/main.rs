@@ -1,15 +1,17 @@
 mod agent;
 mod config;
+mod events;
 mod markdown;
 mod ollama;
 mod session;
 mod tools;
 mod ui;
 
-use agent::{Agent, ConfirmRequest};
+use agent::Agent;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use config::{Config, Overrides};
+use events::Event;
 use ollama::{same_model, Client};
 use session::Session;
 use std::collections::VecDeque;
@@ -73,9 +75,9 @@ async fn main() -> Result<()> {
     }
 
     let session = Session::load_or_new(&cli.session, &config.model, &config.system_prompt)?;
-    let (confirm_tx, confirm_rx) = mpsc::unbounded_channel();
+    let (events_tx, events) = mpsc::unbounded_channel();
     let client = Client::new(&config.host, Duration::from_secs(config.idle_timeout_secs));
-    let agent = Agent { client, registry: Registry { tools: vec![] }, config, confirm_tx };
+    let agent = Agent { client, registry: Registry { tools: vec![] }, config, events: events_tx };
 
     let one_shot = if cli.prompt.is_empty() {
         None
@@ -86,7 +88,7 @@ async fn main() -> Result<()> {
     };
 
     let mut ui = Repl {
-        agent, session, lines: ui::spawn_stdin_reader(), confirm_rx, queue: VecDeque::new(),
+        agent, session, lines: ui::spawn_stdin_reader(), events, view: ui::TerminalView::default(), queue: VecDeque::new(),
         stdin_closed: false, context_checked: false, base, cli_settings, no_tools: cli.no_tools,
     };
     for problem in ui.apply_settings()? {
@@ -163,6 +165,35 @@ fn build_registry(config: &Config) -> Result<Registry> {
     Ok(registry)
 }
 
+/// Run a core call that reports through events but never asks for approval,
+/// drawing them as they arrive. Ctrl-C abandons it.
+async fn drive<T>(
+    fut: impl std::future::Future<Output = T>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    view: &mut ui::TerminalView,
+    config: &Config,
+) -> Option<T> {
+    tokio::pin!(fut);
+    let result = loop {
+        tokio::select! {
+            v = &mut fut => break Some(v),
+            Some(event) = events.recv() => view.show(event, config),
+            _ = tokio::signal::ctrl_c() => break None,
+        }
+    };
+    // Events sent after the last poll; a cancelled call's are dropped.
+    while let Ok(event) = events.try_recv() {
+        if result.is_some() {
+            view.show(event, config);
+        }
+    }
+    view.end_response();
+    if result.is_none() {
+        eprintln!("\n{}", ui::dim("[cancelled]"));
+    }
+    result
+}
+
 /// Run `fut` unless Ctrl-C arrives first. Once the REPL has installed its
 /// Ctrl-C handler the default "kill the process" no longer applies, so any
 /// slow call made outside a turn must be raced against it explicitly.
@@ -198,7 +229,9 @@ struct Repl {
     agent: Agent,
     session: Session,
     lines: mpsc::UnboundedReceiver<String>,
-    confirm_rx: mpsc::UnboundedReceiver<ConfirmRequest>,
+    /// What the agent reports while it works, drawn by `view`.
+    events: mpsc::UnboundedReceiver<Event>,
+    view: ui::TerminalView,
     /// Prompts typed while a turn was running; served in order afterwards.
     queue: VecDeque<String>,
     stdin_closed: bool,
@@ -309,29 +342,25 @@ impl Repl {
         let turn = self.agent.turn(&mut self.session, input);
         tokio::pin!(turn);
         let mut pending: Option<oneshot::Sender<bool>> = None;
-        loop {
+        let result = loop {
             tokio::select! {
-                res = &mut turn => {
-                    res?;
-                    if !self.context_checked {
-                        self.context_checked = true;
-                        warn_if_context_overruns(&self.agent).await;
+                res = &mut turn => break Some(res),
+                Some(event) = self.events.recv() => match event {
+                    Event::Confirm { tool, reply } => {
+                        let queued_answer = self.queue.front().and_then(|l| parse_yes_no(l));
+                        if let Some(answer) = queued_answer {
+                            self.queue.pop_front();
+                            let _ = reply.send(answer);
+                        } else if self.stdin_closed {
+                            let _ = reply.send(false);
+                        } else {
+                            ui::set_input_mode(ui::InputMode::Cooked);
+                            eprint!("  run {tool}? [y/N] ");
+                            pending = Some(reply);
+                        }
                     }
-                    return Ok(Flow::Continue);
-                }
-                Some((prompt, tx)) = self.confirm_rx.recv() => {
-                    let queued_answer = self.queue.front().and_then(|l| parse_yes_no(l));
-                    if let Some(answer) = queued_answer {
-                        self.queue.pop_front();
-                        let _ = tx.send(answer);
-                    } else if self.stdin_closed {
-                        let _ = tx.send(false);
-                    } else {
-                        ui::set_input_mode(ui::InputMode::Cooked);
-                        eprint!("{prompt}");
-                        pending = Some(tx);
-                    }
-                }
+                    other => self.view.show(other, &self.agent.config),
+                },
                 line = self.lines.recv(), if !self.stdin_closed => match line {
                     None => {
                         self.stdin_closed = true;
@@ -349,12 +378,28 @@ impl Repl {
                         None => {}
                     },
                 },
-                _ = tokio::signal::ctrl_c() => {
-                    eprintln!("\n{}", ui::dim("[cancelled]"));
-                    return Ok(Flow::Continue);
-                }
+                _ = tokio::signal::ctrl_c() => break None,
+            }
+        };
+        // Events sent after the last poll; a cancelled turn's are dropped.
+        while let Ok(event) = self.events.try_recv() {
+            if result.is_some() {
+                self.view.show(event, &self.agent.config);
             }
         }
+        self.view.end_response();
+        match result {
+            Some(res) => {
+                res?;
+                println!();
+                if !self.context_checked {
+                    self.context_checked = true;
+                    warn_if_context_overruns(&self.agent).await;
+                }
+            }
+            None => eprintln!("\n{}", ui::dim("[cancelled]")),
+        }
+        Ok(Flow::Continue)
     }
 
     async fn command(&mut self, cmd: &str) -> Result<Flow> {
@@ -366,8 +411,10 @@ impl Repl {
             ("help", _) => println!("{HELP}"),
             ("clear", _) => { session.clear(); session.save()?; println!("cleared"); }
             ("compact", _) => {
-                if let Some(res) = cancellable(agent.compact(session)).await {
+                let config = &agent.config;
+                if let Some(res) = drive(agent.compact(session), &mut self.events, &mut self.view, config).await {
                     res?;
+                    println!();
                 }
             }
             ("model", None) => {

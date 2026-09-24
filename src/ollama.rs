@@ -2,9 +2,8 @@ use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
+use crate::events::{Event, Events};
 use std::time::Duration;
-use crate::ui;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -152,13 +151,8 @@ struct ChatRequest<'a> {
 pub struct ChatOptions {
     /// Some(false) disables the model's thinking phase; None uses the model default.
     pub think: Option<bool>,
-    /// Echo thinking tokens (dimmed) as they stream.
-    pub show_thinking: bool,
     /// Passed straight through as Ollama's `options` object.
     pub options: Option<Value>,
-    /// Render the reply's Markdown, wrapping prose at this width (0 for the
-    /// terminal's). None prints it as it comes.
-    pub markdown: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -169,22 +163,6 @@ struct ChatChunk {
     done: bool,
     #[serde(default)]
     error: Option<String>,
-}
-
-/// Close out the thinking phase with a durable one-line record of it, so the
-/// fact that the model reasoned (and for how long) survives on screen.
-fn write_thinking_footer(
-    out: &mut impl Write,
-    in_thinking: &mut bool,
-    started: Option<std::time::Instant>,
-) -> Result<()> {
-    let Some(started) = started else { return Ok(()) };
-    if *in_thinking {
-        writeln!(out, "{}", ui::RESET)?;
-        *in_thinking = false;
-    }
-    writeln!(out, "{}", ui::dim(&format!("\u{1f4ad} thought for {}s", started.elapsed().as_secs())))?;
-    Ok(())
 }
 
 pub struct Client {
@@ -286,14 +264,15 @@ impl Client {
         Ok(ps.models)
     }
 
-    /// Stream a chat completion, echoing content tokens to stdout as they
-    /// arrive. Returns the fully assembled assistant message.
+    /// Stream a chat completion, reporting thinking and reply text through
+    /// `events` as they arrive. Returns the fully assembled assistant message.
     pub async fn chat_stream(
         &self,
         model: &str,
         messages: &[Message],
         tools: &[Value],
         opts: ChatOptions,
+        events: &Events,
     ) -> Result<Message> {
         let req = ChatRequest {
             model,
@@ -303,7 +282,7 @@ impl Client {
             think: opts.think,
             options: opts.options.as_ref(),
         };
-        let spinner = crate::ui::Spinner::start("waiting for model");
+        let _ = events.send(Event::Request);
         let resp = self
             .http
             .post(format!("{}/api/chat", self.host))
@@ -321,21 +300,6 @@ impl Client {
         let mut assembled = Message::new(Role::Assistant, "");
         let mut buf = Vec::new();
         let mut stream = resp.bytes_stream();
-        let mut out = std::io::stdout().lock();
-        let mut in_thinking = false;
-        let mut spinner = Some(spinner);
-        let mut thinking_started: Option<std::time::Instant> = None;
-        let mut content_started = false;
-        let mut markdown = opts
-            .markdown
-            .filter(|_| std::io::IsTerminal::is_terminal(&std::io::stdout()))
-            .map(|wrap| {
-                // One column spare: writing into the last one makes some
-                // terminals wrap early.
-                let cols = ui::terminal_width().unwrap_or(100).saturating_sub(1);
-                let wrap = if wrap == 0 { cols } else { wrap.min(cols) };
-                crate::markdown::Markdown::new(wrap, cols)
-            });
 
         'stream: while let Some(chunk) = stream.next().await {
             buf.extend_from_slice(&chunk.map_err(|e| self.explain(e))?);
@@ -350,38 +314,13 @@ impl Client {
                     bail!("ollama error: {err}");
                 }
                 if let Some(msg) = parsed.message {
-                    let visible = (!msg.content.is_empty())
-                        || !msg.tool_calls.is_empty()
-                        || (opts.show_thinking && msg.thinking.as_deref().is_some_and(|t| !t.is_empty()));
-                    if visible {
-                        if let Some(sp) = spinner.take() { sp.stop(); }
-                    } else if let Some(sp) = &spinner {
-                        if msg.thinking.is_some() { sp.set_label("thinking"); }
-                    }
                     if let Some(t) = msg.thinking.filter(|t| !t.is_empty()) {
-                        thinking_started.get_or_insert_with(std::time::Instant::now);
-                        if opts.show_thinking {
-                            if !in_thinking {
-                                write!(out, "\n{}\u{1f4ad} ", ui::GRAY)?;
-                                in_thinking = true;
-                            }
-                            write!(out, "{t}")?;
-                            out.flush()?;
-                        }
                         assembled.thinking.get_or_insert_with(String::new).push_str(&t);
+                        let _ = events.send(Event::Thinking(t));
                     }
                     if !msg.content.is_empty() {
-                        if !content_started {
-                            content_started = true;
-                            write_thinking_footer(&mut out, &mut in_thinking, thinking_started)?;
-                            writeln!(out)?;
-                        }
-                        match markdown.as_mut() {
-                            Some(md) => write!(out, "{}", md.push(&msg.content))?,
-                            None => write!(out, "{}", msg.content)?,
-                        }
-                        out.flush()?;
                         assembled.content.push_str(&msg.content);
+                        let _ = events.send(Event::Token(msg.content));
                     }
                     assembled.tool_calls.extend(msg.tool_calls);
                 }
@@ -390,13 +329,7 @@ impl Client {
                 }
             }
         }
-        if let Some(md) = markdown.as_mut() {
-            write!(out, "{}", md.finish())?;
-        }
-        if !content_started {
-            write_thinking_footer(&mut out, &mut in_thinking, thinking_started)?;
-        }
-        out.flush()?;
+        let _ = events.send(Event::ResponseEnd);
         Ok(assembled)
     }
 }

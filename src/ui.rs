@@ -1,3 +1,6 @@
+use crate::config::Config;
+use crate::events::Event;
+use crate::markdown::Markdown;
 use std::io::{IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 #[cfg(unix)]
@@ -250,6 +253,144 @@ pub fn spawn_stdin_reader() -> tokio::sync::mpsc::UnboundedReceiver<String> {
         }
     });
     rx
+}
+
+/// Draws the core's events on the terminal: a spinner while waiting, dimmed
+/// thinking, the reply rendered from Markdown, tool calls and notices.
+#[derive(Default)]
+pub struct TerminalView {
+    spinner: Option<Spinner>,
+    markdown: Option<Markdown>,
+    thinking_since: Option<Instant>,
+    /// Thinking text is being printed and its line is still open.
+    in_thinking: bool,
+    replying: bool,
+}
+
+impl TerminalView {
+    /// Present one event. `Confirm` needs an answer from the user, which is
+    /// the caller's job; one that reaches here is declined.
+    pub fn show(&mut self, event: Event, config: &Config) {
+        match event {
+            Event::Request => {
+                self.end_response();
+                self.spinner = Some(Spinner::start("waiting for model"));
+            }
+            Event::Thinking(t) => {
+                self.thinking_since.get_or_insert_with(Instant::now);
+                if config.show_thinking {
+                    self.stop_spinner();
+                    if !self.in_thinking {
+                        print!("\n{GRAY}\u{1f4ad} ");
+                        self.in_thinking = true;
+                    }
+                    print!("{t}");
+                } else if let Some(sp) = &self.spinner {
+                    sp.set_label("thinking");
+                }
+            }
+            Event::Token(t) => {
+                self.stop_spinner();
+                if !self.replying {
+                    self.replying = true;
+                    self.thinking_footer();
+                    println!();
+                    self.markdown = config.markdown.then(|| markdown_renderer(config.wrap_width)).flatten();
+                }
+                match self.markdown.as_mut() {
+                    Some(md) => print!("{}", md.push(&t)),
+                    None => print!("{t}"),
+                }
+            }
+            Event::ResponseEnd => self.end_response(),
+            Event::ToolCall { name, args, confirm } => {
+                self.end_response();
+                // When asking for approval, show every argument in full on
+                // its own line: a one-line summary can hide what matters.
+                let shown = if confirm { describe_args(&args) } else { compact_args(&args) };
+                eprintln!("\n{}", paint(TOOL, &format!("⚙ {name} {shown}")));
+            }
+            Event::Confirm { reply, .. } => {
+                let _ = reply.send(false);
+            }
+            Event::ToolFailed(e) => eprintln!("{}", paint(ERR, &format!("  ✗ {e}"))),
+            Event::Notice(text) => {
+                self.end_response();
+                eprintln!("{}", dim(&text));
+            }
+        }
+        let _ = std::io::stdout().flush();
+    }
+
+    /// Close whatever the current response left open: the spinner, reply
+    /// text still held back for layout, the thinking line.
+    pub fn end_response(&mut self) {
+        self.stop_spinner();
+        if let Some(mut md) = self.markdown.take() {
+            print!("{}", md.finish());
+        }
+        if !self.replying {
+            self.thinking_footer();
+        }
+        self.replying = false;
+        let _ = std::io::stdout().flush();
+    }
+
+    fn stop_spinner(&mut self) {
+        if let Some(sp) = self.spinner.take() {
+            sp.stop();
+        }
+    }
+
+    /// End the thinking phase with a one-line record of it, so the fact
+    /// that the model reasoned (and for how long) stays on screen.
+    fn thinking_footer(&mut self) {
+        let Some(since) = self.thinking_since.take() else { return };
+        if self.in_thinking {
+            println!("{RESET}");
+            self.in_thinking = false;
+        }
+        println!("{}", dim(&format!("\u{1f4ad} thought for {}s", since.elapsed().as_secs())));
+    }
+}
+
+/// A renderer sized to the terminal, or None when stdout is not one.
+fn markdown_renderer(wrap_width: usize) -> Option<Markdown> {
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
+    // One column spare: writing into the last one makes some terminals
+    // wrap early.
+    let cols = terminal_width().unwrap_or(100).saturating_sub(1);
+    let wrap = if wrap_width == 0 { cols } else { wrap_width.min(cols) };
+    Some(Markdown::new(wrap, cols))
+}
+
+fn compact_args(args: &serde_json::Value) -> String {
+    let s = args.to_string();
+    if s.len() > 160 { format!("{}…", &s[..s.floor_char_boundary(160)]) } else { s }
+}
+
+/// One `key: value` line per argument, strings unquoted. Very long values
+/// are clipped but say how much was left out.
+fn describe_args(args: &serde_json::Value) -> String {
+    const MAX: usize = 2000;
+    let Some(obj) = args.as_object() else { return args.to_string() };
+    let mut out = String::new();
+    for (k, v) in obj {
+        let text = match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let shown = if text.len() > MAX {
+            let cut = text.floor_char_boundary(MAX);
+            format!("{}… [{} more bytes]", &text[..cut], text.len() - cut)
+        } else {
+            text
+        };
+        out.push_str(&format!("\n  {k}: {}", shown.replace('\n', "\n    ")));
+    }
+    out
 }
 
 /// Columns in the terminal stdout is attached to, if it can be found.
