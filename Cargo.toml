@@ -25,6 +25,12 @@ chrono = { version = "0.4", features = ["serde"] }
 walkdir = "2"
 regex = "1"
 unicode-width = "0.1"
+# Only in builds with `--features gui`.
+eframe = { version = "0.36", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+
+[features]
+# A windowed front end: `shuttle --gui`.
+gui = ["dep:eframe"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }

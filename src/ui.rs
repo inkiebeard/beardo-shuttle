@@ -366,14 +366,14 @@ fn markdown_renderer(wrap_width: usize) -> Option<Markdown> {
     Some(Markdown::new(wrap, cols))
 }
 
-fn compact_args(args: &serde_json::Value) -> String {
+pub fn compact_args(args: &serde_json::Value) -> String {
     let s = args.to_string();
     if s.len() > 160 { format!("{}…", &s[..s.floor_char_boundary(160)]) } else { s }
 }
 
 /// One `key: value` line per argument, strings unquoted. Very long values
 /// are clipped but say how much was left out.
-fn describe_args(args: &serde_json::Value) -> String {
+pub fn describe_args(args: &serde_json::Value) -> String {
     const MAX: usize = 2000;
     let Some(obj) = args.as_object() else { return args.to_string() };
     let mut out = String::new();

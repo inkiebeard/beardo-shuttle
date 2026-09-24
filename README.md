@@ -7,8 +7,11 @@ lets you bolt on new integrations with a few lines of config or Rust.
 ## Build
 
 ```bash
-cargo build --release   # binary at target/release/shuttle
+cargo install --path .  # installs `shuttle` into ~/.cargo/bin, which is on PATH
 ```
+
+Re-run it after pulling changes. To build without installing, use
+`cargo build --release` and run `./target/release/shuttle`.
 
 Requires a running Ollama and a model that supports tool calling
 (`qwen3.5:4b` is the default; `mistral-small` also works). `shuttle models`
@@ -55,6 +58,23 @@ boundaries at `wrap_width` columns (default 100, or the window if narrower).
 Text still appears word by word; only a table waits until its last row has
 arrived. `/set markdown false` shows the raw text, and output piped to a file
 or another program is never rendered.
+
+## Window
+
+A build with the `gui` feature can open a window instead of using the
+terminal. It uses the same agent, sessions, settings and tools:
+
+```bash
+cargo install --path . --features gui
+shuttle --gui                 # or: shuttle --gui -s myproj -m qwen3.5:4b
+```
+
+The window keeps the terminal's look (dark, monospace) but is a real GUI:
+selectable text, real table grids, collapsible thinking and tool arguments,
+and Approve/Deny buttons for tools that need confirmation. Enter sends,
+Shift+Enter adds a line, Esc (or Stop) cancels a turn, and `/clear` or the
+Clear button wipes the session. Other slash commands are terminal-only for
+now. Builds without the feature stay terminal-only and small.
 
 ## Thinking models
 

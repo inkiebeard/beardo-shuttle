@@ -1,6 +1,8 @@
 mod agent;
 mod config;
 mod events;
+#[cfg(feature = "gui")]
+mod gui;
 mod markdown;
 mod ollama;
 mod session;
@@ -42,6 +44,10 @@ struct Cli {
     /// Disable the model's thinking phase entirely (faster, less reasoning)
     #[arg(long)]
     no_think: bool,
+    /// Open a window instead of using the terminal (needs a build with
+    /// `--features gui`)
+    #[arg(long)]
+    gui: bool,
     /// One-shot prompt; omit for interactive REPL. Use "-" to read from stdin.
     prompt: Vec<String>,
     #[command(subcommand)]
@@ -104,6 +110,16 @@ async fn main() -> Result<()> {
         None => {}
     }
     ui.agent.config.model = ui.session.model.clone();
+
+    if cli.gui {
+        #[cfg(feature = "gui")]
+        {
+            let Repl { agent, session, events, .. } = ui;
+            return gui::run(agent, session, events);
+        }
+        #[cfg(not(feature = "gui"))]
+        anyhow::bail!("this build has no GUI; reinstall with `cargo install --path . --features gui`");
+    }
     let result = match one_shot {
         Some(prompt) => ui.run_turn(&prompt).await.map(|_| ()),
         None => ui.run().await,
