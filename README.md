@@ -76,7 +76,9 @@ Shift+Enter adds a line, and Esc (or Stop) cancels a turn. Every slash command
 works as in the terminal. A sidebar (☰) lists sessions to switch between,
 create or delete; the model name in the top bar is a picker; and the settings
 panel (⚙) edits this session's settings, including a multi-line editor for
-its system prompt. Builds without the feature stay terminal-only and small.
+its system prompt. Right-click selected text in the transcript to reply
+quoting it, start a new session from it, or copy it. Builds without the
+feature stay terminal-only and small.
 
 ## Thinking models
 

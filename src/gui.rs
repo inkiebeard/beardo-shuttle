@@ -17,7 +17,9 @@ use eframe::egui::{
     TextFormat, TextStyle, TextWrapMode,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
@@ -53,9 +55,11 @@ pub fn run(shell: Shell, events: mpsc::UnboundedReceiver<Event>) -> Result<()> {
             options,
             Box::new(move |cc| {
                 set_style(&cc.egui_ctx);
+                let grab = SelectionGrab::default();
+                cc.egui_ctx.add_plugin(grab.clone());
                 runtime.spawn(worker(shell, request_rx, cancel_rx, updates_tx, cc.egui_ctx.clone()));
                 let _ = requests.send(Request::ListModels);
-                Ok(Box::new(App { state: app_state, events, updates, requests, cancel }))
+                Ok(Box::new(App { state: app_state, events, updates, requests, cancel, grab }))
             }),
         )
     })
@@ -372,6 +376,15 @@ struct State {
     custom_value: String,
     /// The system prompt being edited; None shows the one in effect.
     system_edit: Option<String>,
+    /// The menu for selected transcript text: where it opened, and the text.
+    selection_menu: Option<(egui::Pos2, String)>,
+    /// Where the pointer was when the menu was asked for, until the text
+    /// arrives next frame.
+    menu_requested_at: Option<egui::Pos2>,
+    /// Put the caret at the end of the input on the next frame.
+    caret_to_end: bool,
+    /// The transcript's area last frame, for telling where a right-click was.
+    transcript_rect: Option<egui::Rect>,
 }
 
 struct App {
@@ -380,6 +393,53 @@ struct App {
     updates: std_mpsc::Receiver<Update>,
     requests: mpsc::UnboundedSender<Request>,
     cancel: mpsc::UnboundedSender<()>,
+    grab: SelectionGrab,
+}
+
+/// Captures the transcript's selected text. egui only assembles a label
+/// selection's text when it copies it, at the end of a pass; registered
+/// after egui's own selection plugin, this runs next and, when asked, takes
+/// that text instead of letting it reach the clipboard.
+#[derive(Default, Clone)]
+struct SelectionGrab {
+    wanted: Arc<AtomicBool>,
+    text: Arc<Mutex<Option<String>>>,
+}
+
+impl egui::plugin::Plugin for SelectionGrab {
+    fn debug_name(&self) -> &'static str {
+        "SelectionGrab"
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        if !self.wanted.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let copied = ui.ctx().output_mut(|o| {
+            let mut copied = None;
+            o.commands.retain(|c| match c {
+                egui::OutputCommand::CopyText(t) => {
+                    copied = Some(t.clone());
+                    false
+                }
+                _ => true,
+            });
+            copied
+        });
+        *self.text.lock().unwrap() = copied;
+    }
+}
+
+impl SelectionGrab {
+    /// Ask for the selection: egui copies it this pass and we take it.
+    fn request(&self, ctx: &egui::Context) {
+        self.wanted.store(true, Ordering::Relaxed);
+        ctx.input_mut(|i| i.events.push(egui::Event::Copy));
+    }
+
+    fn take(&self) -> Option<String> {
+        self.text.lock().unwrap().take()
+    }
 }
 
 impl App {
@@ -561,11 +621,14 @@ impl eframe::App for App {
         if self.state.show_settings {
             egui::Panel::right("settings").default_size(340.0).size_range(240.0..=560.0).show(ui, |ui| self.settings_panel(ui));
         }
+        self.watch_selection(ui);
         egui::CentralPanel::default().show(ui, |ui| {
+            self.state.transcript_rect = Some(ui.max_rect());
             ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
                 draw_transcript(ui, &mut self.state);
             });
         });
+        self.selection_menu(ui);
     }
 }
 
@@ -590,6 +653,71 @@ impl App {
                 }
             });
         });
+    }
+
+    /// A right-click over selected transcript text asks for the text; it
+    /// arrives at the end of this pass and opens the menu next frame.
+    fn watch_selection(&mut self, ui: &mut egui::Ui) {
+        if let Some(at) = self.state.menu_requested_at.take() {
+            if let Some(text) = self.grab.take().filter(|t| !t.trim().is_empty()) {
+                self.state.selection_menu = Some((at, text));
+            }
+        }
+        let ctx = ui.ctx().clone();
+        let clicked_at = ctx.input(|i| i.pointer.secondary_clicked().then(|| i.pointer.interact_pos()).flatten());
+        let Some(at) = clicked_at else { return };
+        let has_selection = ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
+        if has_selection && self.state.transcript_rect.is_some_and(|r| r.contains(at)) {
+            self.grab.request(&ctx);
+            self.state.menu_requested_at = Some(at);
+            ctx.request_repaint();
+        }
+    }
+
+    fn selection_menu(&mut self, ui: &mut egui::Ui) {
+        let Some((at, text)) = self.state.selection_menu.clone() else { return };
+        let idle = self.state.busy.is_none();
+        let mut close = ui.input(|i| i.key_pressed(Key::Escape));
+        let area = egui::Area::new(egui::Id::new("selection_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at)
+            .show(ui.ctx(), |ui| {
+                Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(200.0);
+                    if ui.add_enabled(idle, egui::Button::new("↩ Reply quoting this")).clicked() {
+                        self.quote_into_input(&text);
+                        close = true;
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("＋ New session from this")).clicked() {
+                        let name = session_name_for(&text, &self.state.snapshot.sessions);
+                        self.state.input.clear();
+                        self.quote_into_input(&text);
+                        self.quiet(format!("session {name}"));
+                        close = true;
+                    }
+                    if ui.button("⧉ Copy").clicked() {
+                        ui.ctx().copy_text(text.clone());
+                        close = true;
+                    }
+                });
+            });
+        let clicked_elsewhere = ui.input(|i| i.pointer.any_pressed())
+            && !ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| area.response.rect.contains(p));
+        if close || clicked_elsewhere {
+            self.state.selection_menu = None;
+        }
+    }
+
+    /// Add `text` to the input as a quotation, with the caret on a new line
+    /// after it, ready for the reply.
+    fn quote_into_input(&mut self, text: &str) {
+        let input = &mut self.state.input;
+        if !input.trim().is_empty() && !input.ends_with('\n') {
+            input.push('\n');
+        }
+        input.push_str(&format!("\"{}\"\n", text.trim()));
+        self.state.caret_to_end = true;
+        self.state.focus_input = true;
     }
 
     fn model_picker(&mut self, ui: &mut egui::Ui) {
@@ -800,6 +928,14 @@ impl App {
                 .desired_width(width)
                 .hint_text(if busy { "working… (Esc to stop)" } else { "Message or /command · Enter to send · Shift+Enter for a newline" });
             let response = ui.add(edit);
+            if self.state.caret_to_end {
+                self.state.caret_to_end = false;
+                if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+                    let end = egui::text::CCursor::new(self.state.input.chars().count());
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    state.store(ui.ctx(), id);
+                }
+            }
             if self.state.focus_input {
                 response.request_focus();
                 self.state.focus_input = false;
@@ -860,6 +996,27 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
             }
         }
     }
+}
+
+/// A session name from the first few words of `text`, unused so far.
+fn session_name_for(text: &str, existing: &[(String, String)]) -> String {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(4)
+        .map(str::to_lowercase)
+        .collect();
+    let mut base = words.join("-");
+    base.truncate(base.floor_char_boundary(40));
+    let base = if base.is_empty() { "quote".to_string() } else { base };
+    let taken = |name: &str| existing.iter().any(|(n, _)| n == name);
+    let mut name = base.clone();
+    let mut n = 2;
+    while taken(&name) {
+        name = format!("{base}-{n}");
+        n += 1;
+    }
+    name
 }
 
 /// The system prompt in effect, and whether this session sets its own.
@@ -1074,5 +1231,18 @@ fn draw_tool(ui: &mut egui::Ui, i: usize, tool: &mut ToolEntry) {
     }
     if let Some(e) = &tool.failed {
         ui.label(RichText::new(format!("  ✗ {e}")).color(ui.visuals().error_fg_color));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_names_come_from_the_first_words_and_never_clash() {
+        let existing = vec![("niagara-park-new-south".to_string(), String::new())];
+        assert_eq!(session_name_for("Niagara Park, New South Wales - Wikipedia", &[]), "niagara-park-new-south");
+        assert_eq!(session_name_for("Niagara Park, New South Wales", &existing), "niagara-park-new-south-2");
+        assert_eq!(session_name_for("— ✓ —", &[]), "quote");
     }
 }
