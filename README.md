@@ -30,7 +30,7 @@ shuttle --no-think "..."                         # disable the thinking phase (f
 shuttle sessions | forget <name> | models | init
 ```
 
-REPL commands: `/help /clear /compact /model /tools /config /set /unset /thinking /think on|off /sessions /quit`.
+REPL commands: `/help /clear /compact /model /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /forget <name> /quit`.
 
 `/model` with no argument prints the current model's card: family, parameter
 count, quantization, maximum context, capabilities, the model's own default
@@ -72,9 +72,11 @@ shuttle --gui                 # or: shuttle --gui -s myproj -m qwen3.5:4b
 The window keeps the terminal's look (dark, monospace) but is a real GUI:
 selectable text, real table grids, collapsible thinking and tool arguments,
 and Approve/Deny buttons for tools that need confirmation. Enter sends,
-Shift+Enter adds a line, Esc (or Stop) cancels a turn, and `/clear` or the
-Clear button wipes the session. Other slash commands are terminal-only for
-now. Builds without the feature stay terminal-only and small.
+Shift+Enter adds a line, and Esc (or Stop) cancels a turn. Every slash command
+works as in the terminal. A sidebar (☰) lists sessions to switch between,
+create or delete; the model name in the top bar is a picker; and the settings
+panel (⚙) edits this session's settings, including a multi-line editor for
+its system prompt. Builds without the feature stay terminal-only and small.
 
 ## Thinking models
 
@@ -188,6 +190,11 @@ type and anything else is taken as a string; `null` clears an optional key.
 /unset search.region
 /config            # show everything in effect
 ```
+
+The system prompt has its own command, since it is usually long: `/system`
+shows the one in effect, `/system <text>` sets this session's, and
+`/system reset` returns to the config's. In the window, the settings panel
+has a multi-line editor for it.
 
 Settings are saved with the session and applied on top of the config file each
 time it loads; launch flags such as `--no-think` apply on top of both, until a

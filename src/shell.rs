@@ -23,6 +23,9 @@ pub const HELP: &str = "\
 /set <key> <val>   override a config key for this session, e.g.
                    /set search.region au-en   /set options.temperature 0.2
 /unset <key>       revert a key to the config value
+/system            show the system prompt in effect
+/system <text>     set this session's system prompt
+/system reset      go back to the config's system prompt
 /thinking          toggle display of the model's thinking (session setting)
 /think on|off      enable/disable the model's thinking phase (session setting)
 /sessions          list saved sessions
@@ -273,6 +276,21 @@ impl Shell {
                 Ok(()) => say(Tone::Normal, format!("{key} reverted to the config value")),
                 Err(e) => say(Tone::Error, format!("cannot unset: {e:#}")),
             },
+            ("system", None) => {
+                let from = if self.session.settings.contains_key("system_prompt") { "this session" } else { "config" };
+                let mut lines = say(Tone::Dim, format!("system prompt (from {from}):"));
+                lines.push((Tone::Normal, self.agent.config.system_prompt.clone()));
+                lines
+            }
+            ("system", Some("reset" | "default")) => match self.change_setting("system_prompt", None) {
+                Ok(()) => say(Tone::Normal, "system prompt reverted to the config's"),
+                Err(_) => say(Tone::Dim, "this session already uses the config's system prompt"),
+            },
+            ("system", Some(text)) => {
+                // Taken literally, not read as TOML like /set values.
+                self.change_setting("system_prompt", Some(text.into()))?;
+                say(Tone::Normal, "system prompt set for this session")
+            }
             ("tools", _) => say(Tone::Normal, self.agent.registry.names().join("\n")),
             ("thinking", _) => {
                 let on = !self.agent.config.show_thinking;

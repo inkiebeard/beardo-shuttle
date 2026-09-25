@@ -370,6 +370,8 @@ struct State {
     editing: Option<String>,
     custom_key: String,
     custom_value: String,
+    /// The system prompt being edited; None shows the one in effect.
+    system_edit: Option<String>,
 }
 
 struct App {
@@ -394,6 +396,11 @@ impl App {
                     // Fields not being typed in pick up the new values.
                     let editing = self.state.editing.clone();
                     self.state.edits.retain(|k, _| Some(k) == editing.as_ref());
+                    // An unedited system prompt follows the new value.
+                    let old = system_prompt(&self.state.snapshot).0;
+                    if self.state.system_edit.as_deref().is_none_or(|e| e == old) {
+                        self.state.system_edit = None;
+                    }
                     // /thinking changed the setting: follow it.
                     if snapshot.show_thinking != self.state.snapshot.show_thinking {
                         self.state.show_thinking = snapshot.show_thinking;
@@ -693,10 +700,36 @@ impl App {
         ui.separator();
         let mut commands = vec![];
         let mut focused = None;
+        let (prompt, custom) = system_prompt(&self.state.snapshot);
+        ui.add_enabled_ui(idle, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("System prompt").strong());
+                if custom {
+                    ui.label(RichText::new("(this session)").small().color(USER_COLOR));
+                }
+            });
+            let text = self.state.system_edit.get_or_insert_with(|| prompt.clone());
+            ui.add(egui::TextEdit::multiline(text).desired_rows(6).desired_width(f32::INFINITY));
+            let changed = *text != prompt;
+            let apply = format!("system {}", text.trim());
+            let can_apply = changed && !text.trim().is_empty();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(can_apply, egui::Button::new("Apply")).clicked() {
+                    commands.push(apply);
+                }
+                if ui.add_enabled(changed, egui::Button::new("Undo edits")).clicked() {
+                    self.state.system_edit = None;
+                }
+                if custom && ui.button("Reset to config").clicked() {
+                    commands.push("system reset".to_string());
+                }
+            });
+        });
+        ui.separator();
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.add_enabled_ui(idle, |ui| {
                 egui::Grid::new("settings").num_columns(3).spacing([8.0, 6.0]).striped(true).show(ui, |ui| {
-                    for setting in &self.state.snapshot.settings {
+                    for setting in self.state.snapshot.settings.iter().filter(|s| s.key != "system_prompt") {
                         let key = setting.key.as_str();
                         let label = RichText::new(key).monospace();
                         ui.label(if setting.overridden { label.strong().color(USER_COLOR) } else { label.weak() });
@@ -827,6 +860,16 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
             }
         }
     }
+}
+
+/// The system prompt in effect, and whether this session sets its own.
+fn system_prompt(snapshot: &Snapshot) -> (String, bool) {
+    snapshot
+        .settings
+        .iter()
+        .find(|s| s.key == "system_prompt")
+        .map(|s| (s.value.as_str().unwrap_or_default().to_string(), s.overridden))
+        .unwrap_or_default()
 }
 
 /// A setting's value as it reads in a text field: strings bare, nothing for
