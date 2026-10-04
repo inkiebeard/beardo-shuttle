@@ -837,7 +837,12 @@ impl App {
                 }
             });
             let text = self.state.system_edit.get_or_insert_with(|| prompt.clone());
-            ui.add(egui::TextEdit::multiline(text).desired_rows(6).desired_width(f32::INFINITY));
+            // Capped to a share of the panel and scrolling inside, so a long
+            // prompt never pushes the buttons and settings off a short screen.
+            let cap = (ui.available_height() * 0.35).clamp(60.0, 220.0);
+            ScrollArea::vertical().id_salt("system_prompt").max_height(cap).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(text).desired_rows(3).desired_width(f32::INFINITY));
+            });
             let changed = *text != prompt;
             let apply = format!("system {}", text.trim());
             let can_apply = changed && !text.trim().is_empty();
