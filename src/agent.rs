@@ -1,13 +1,14 @@
 use crate::config::Config;
 use crate::events::{Event, Events};
-use crate::ollama::{ChatOptions, Client, Message, Role};
+use crate::backend::Backend;
+use crate::ollama::{ChatOptions, Message, Role};
 use crate::session::Session;
 use crate::tools::Registry;
 use anyhow::{bail, Result};
 use tokio::sync::oneshot;
 
 pub struct Agent {
-    pub client: Client,
+    pub client: Box<dyn Backend>,
     pub registry: Registry,
     pub config: Config,
     /// Everything the agent has to show goes out here; it never prints.

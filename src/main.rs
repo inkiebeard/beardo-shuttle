@@ -1,4 +1,5 @@
 mod agent;
+mod backend;
 mod config;
 mod events;
 #[cfg(feature = "gui")]
@@ -15,11 +16,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use config::{Config, Overrides};
 use events::Event;
-use ollama::Client;
 use session::Session;
 use shell::{Outcome, Shell, Tone};
 use std::collections::VecDeque;
-use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tools::Registry;
 #[derive(Parser)]
@@ -84,7 +83,7 @@ async fn main() -> Result<()> {
 
     let session = Session::load_or_new(&cli.session, &config.model, &config.system_prompt)?;
     let (events_tx, events) = mpsc::unbounded_channel();
-    let client = Client::new(&config.host, Duration::from_secs(config.idle_timeout_secs));
+    let client = backend::make(&config)?;
     let agent = Agent { client, registry: Registry { tools: vec![] }, config, events: events_tx };
 
     let one_shot = if cli.prompt.is_empty() {
@@ -145,8 +144,8 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
             println!("forgot session `{name}`");
         }
         Cmd::Models => {
-            let client = Client::new(&config.host, Duration::from_secs(config.idle_timeout_secs));
-            print_lines(&shell::model_list(&client, &config.model).await?)
+            let client = backend::make(config)?;
+            print_lines(&shell::model_list(&*client, &config.model).await?)
         }
         Cmd::Tool { name, args } => {
             let args: serde_json::Value = match args {

@@ -5,6 +5,9 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Where models run: `ollama` (a server at `host`) or `local` (inside
+    /// this process; needs a build with `--features local`).
+    pub backend: String,
     pub host: String,
     pub model: String,
     pub system_prompt: String,
@@ -181,6 +184,7 @@ fn empty_schema() -> serde_json::Value {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            backend: "ollama".into(),
             host: "http://localhost:11434".into(),
             model: "qwen3.5:4b".into(),
             system_prompt: DEFAULT_SYSTEM.trim().into(),

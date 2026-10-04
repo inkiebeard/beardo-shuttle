@@ -4,11 +4,11 @@
 
 use crate::agent::Agent;
 use crate::config::{self, Config, Overrides};
-use crate::ollama::{same_model, Client};
+use crate::backend::{self, Backend};
+use crate::ollama::same_model;
 use crate::session::Session;
 use crate::tools::{self, Registry};
 use anyhow::Result;
-use std::time::Duration;
 
 pub const HELP: &str = "\
 /help              this message
@@ -164,8 +164,12 @@ impl Shell {
         if !self.no_tools {
             self.agent.registry = build_registry(&config)?;
         }
-        if config.host != self.agent.config.host || config.idle_timeout_secs != self.agent.config.idle_timeout_secs {
-            self.agent.client = Client::new(&config.host, Duration::from_secs(config.idle_timeout_secs));
+        let c = &self.agent.config;
+        if config.backend != c.backend
+            || config.host != c.host
+            || config.idle_timeout_secs != c.idle_timeout_secs
+        {
+            self.agent.client = backend::make(&config)?;
         }
         self.agent.config = config;
         Ok(problems)
@@ -243,8 +247,8 @@ impl Shell {
                 return Ok(Outcome::Cleared);
             }
             ("help", _) => say(Tone::Normal, HELP),
-            ("model", None) => model_card(&self.agent.client, &self.agent.config.model).await?,
-            ("model", Some("--list" | "-l" | "list")) => model_list(&self.agent.client, &self.agent.config.model).await?,
+            ("model", None) => model_card(&*self.agent.client, &self.agent.config.model).await?,
+            ("model", Some("--list" | "-l" | "list")) => model_list(&*self.agent.client, &self.agent.config.model).await?,
             ("model", Some(name)) => match self.agent.client.show(name).await {
                 Ok(card) => {
                     let mut lines = Lines::new();
@@ -327,7 +331,7 @@ impl Shell {
 }
 
 /// A model's details, and the window it is loaded with if it is resident.
-async fn model_card(client: &Client, model: &str) -> Result<Lines> {
+async fn model_card(client: &dyn Backend, model: &str) -> Result<Lines> {
     let card = client.show(model).await?;
     let mut lines = say(Tone::Accent, model);
     let mut row = |k: &str, v: String| lines.push((Tone::Normal, format!("  {k:<16} {v}")));
@@ -353,7 +357,7 @@ async fn model_card(client: &Client, model: &str) -> Result<Lines> {
 }
 
 /// Every installed model with its capabilities; `*` marks the current one.
-pub async fn model_list(client: &Client, current: &str) -> Result<Lines> {
+pub async fn model_list(client: &dyn Backend, current: &str) -> Result<Lines> {
     Ok(client
         .list_cards()
         .await?

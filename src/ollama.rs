@@ -2,7 +2,9 @@ use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use crate::backend::Backend;
 use crate::events::{Event, Events};
+use async_trait::async_trait;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -184,22 +186,6 @@ impl Client {
         Self { http, host: host.trim_end_matches('/').to_string(), idle_timeout }
     }
 
-    pub async fn list_models(&self) -> Result<Vec<String>> {
-        #[derive(Deserialize)]
-        struct Tags { models: Vec<Tag> }
-        #[derive(Deserialize)]
-        struct Tag { name: String }
-        let tags: Tags = self
-            .http
-            .get(format!("{}/api/tags", self.host))
-            .send()
-            .await
-            .context("connecting to ollama")?
-            .json()
-            .await?;
-        Ok(tags.models.into_iter().map(|t| t.name).collect())
-    }
-
     /// Turn a timeout into advice rather than a bare "operation timed out".
     fn explain(&self, e: reqwest::Error) -> anyhow::Error {
         if e.is_connect() {
@@ -215,9 +201,28 @@ impl Client {
             anyhow::Error::new(e).context("talking to ollama")
         }
     }
+}
+
+#[async_trait]
+impl Backend for Client {
+    async fn list_models(&self) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Tags { models: Vec<Tag> }
+        #[derive(Deserialize)]
+        struct Tag { name: String }
+        let tags: Tags = self
+            .http
+            .get(format!("{}/api/tags", self.host))
+            .send()
+            .await
+            .context("connecting to ollama")?
+            .json()
+            .await?;
+        Ok(tags.models.into_iter().map(|t| t.name).collect())
+    }
 
     /// Full details for one model, from `/api/show`.
-    pub async fn show(&self, model: &str) -> Result<ModelCard> {
+    async fn show(&self, model: &str) -> Result<ModelCard> {
         let resp = self
             .http
             .post(format!("{}/api/show", self.host))
@@ -233,25 +238,8 @@ impl Client {
         Ok(card)
     }
 
-    /// Every installed model with its true capabilities, fetched concurrently.
-    pub async fn list_cards(&self) -> Result<Vec<ModelCard>> {
-        let names = self.list_models().await?;
-        let cards = futures_util::future::join_all(names.iter().map(|n| self.show(n))).await;
-        Ok(names
-            .into_iter()
-            .zip(cards)
-            .map(|(name, card)| card.unwrap_or_else(|_| ModelCard {
-                name,
-                capabilities: vec![],
-                details: ModelDetails::default(),
-                model_info: Default::default(),
-                parameters: String::new(),
-            }))
-            .collect())
-    }
-
     /// Models resident right now, with their loaded context windows.
-    pub async fn running(&self) -> Result<Vec<RunningModel>> {
+    async fn running(&self) -> Result<Vec<RunningModel>> {
         #[derive(Deserialize)]
         struct Ps { #[serde(default)] models: Vec<RunningModel> }
         let ps: Ps = self
@@ -266,7 +254,7 @@ impl Client {
 
     /// Stream a chat completion, reporting thinking and reply text through
     /// `events` as they arrive. Returns the fully assembled assistant message.
-    pub async fn chat_stream(
+    async fn chat_stream(
         &self,
         model: &str,
         messages: &[Message],
