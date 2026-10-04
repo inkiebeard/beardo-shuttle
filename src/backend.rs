@@ -55,7 +55,12 @@ pub trait Backend: Send + Sync {
 pub fn make(config: &Config) -> Result<Box<dyn Backend>> {
     match config.backend.as_str() {
         "ollama" => Ok(Box::new(Client::new(&config.host, Duration::from_secs(config.idle_timeout_secs)))),
-        "local" => anyhow::bail!("this build has no in-process models"),
+        #[cfg(feature = "local")]
+        "local" => Ok(Box::new(crate::local::Local::new(config))),
+        #[cfg(not(feature = "local"))]
+        "local" => anyhow::bail!(
+            "this build has no in-process models; reinstall with `cargo install --path . --features local`"
+        ),
         other => anyhow::bail!("unknown backend `{other}` (expected `ollama` or `local`)"),
     }
 }

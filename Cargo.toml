@@ -28,7 +28,12 @@ unicode-width = "0.1"
 # Only in builds with `--features gui`.
 eframe = { version = "0.36", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 
+# Only in builds with `--features local`: in-process inference via mistral.rs.
+mistralrs = { version = "0.8", optional = true }
+
 [features]
+# Run GGUF models inside this process: `backend = "local"`.
+local = ["dep:mistralrs"]
 # A windowed front end: `shuttle --gui`.
 gui = ["dep:eframe"]
 

@@ -4,6 +4,8 @@ mod config;
 mod events;
 #[cfg(feature = "gui")]
 mod gui;
+#[cfg(feature = "local")]
+mod local;
 mod markdown;
 mod ollama;
 mod session;
@@ -30,6 +32,10 @@ struct Cli {
     /// Override the model from config
     #[arg(short, long)]
     model: Option<String>,
+    /// Where models run: `ollama` (default) or `local` (in this process;
+    /// needs a build with `--features local`)
+    #[arg(long)]
+    backend: Option<String>,
     /// Override the Ollama host
     #[arg(long)]
     host: Option<String>,
@@ -168,6 +174,7 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
 /// for this run without being saved into the session.
 fn launch_settings(cli: &Cli) -> Overrides {
     let mut o = Overrides::new();
+    if let Some(b) = &cli.backend { o.insert("backend".into(), b.clone().into()); }
     if let Some(h) = &cli.host { o.insert("host".into(), h.clone().into()); }
     if cli.yes { o.insert("auto_approve".into(), true.into()); }
     if cli.show_thinking { o.insert("show_thinking".into(), true.into()); }

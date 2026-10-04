@@ -80,6 +80,26 @@ its system prompt. Right-click selected text in the transcript to reply
 quoting it, start a new session from it, or copy it. Builds without the
 feature stay terminal-only and small.
 
+## Running models in-process
+
+By default shuttle talks to an Ollama server. A build with the `local` feature
+can instead run GGUF models inside the shuttle process, through
+[mistral.rs](https://github.com/EricLBuehler/mistral.rs), which applies each
+model's chat template and parses its tool calls:
+
+```
+cargo install --path . --features local
+shuttle --backend local -m qwen3:1.7b
+```
+
+`model` is either a path to a `.gguf` file or the name of a model Ollama has
+already pulled; its GGUF is loaded straight from Ollama's store (`OLLAMA_MODELS`
+or `~/.ollama/models`), without the server running. Set `backend = "local"` in
+the config to make it the default. This build is CPU-only; GPU support is a
+mistral.rs feature (`cuda`, `metal`) not yet wired up here. Only one model is
+held in memory at a time. Models that do not support tools are chatted with
+without them on either backend.
+
 ## Thinking models
 
 Reasoning models such as qwen3.5 stream a separate `thinking` field before the
