@@ -13,14 +13,42 @@ pub struct Agent {
     pub config: Config,
     /// Everything the agent has to show goes out here; it never prints.
     pub events: Events,
+    /// The model last reported as having no tool support, so the notice is
+    /// shown once rather than every turn.
+    no_tools_noted: std::sync::Mutex<Option<String>>,
 }
 
 impl Agent {
+    pub fn new(client: Box<dyn Backend>, registry: Registry, config: Config, events: Events) -> Self {
+        Self { client, registry, config, events, no_tools_noted: Default::default() }
+    }
+
+    /// Tool definitions to send: none for a model that cannot take them, which
+    /// Ollama would reject outright. If the backend cannot say, assume it can.
+    async fn tool_defs(&self) -> Vec<serde_json::Value> {
+        let defs = self.registry.definitions();
+        if defs.is_empty() {
+            return defs;
+        }
+        let model = &self.config.model;
+        match self.client.show(model).await {
+            Ok(card) if !card.supports_tools() => {
+                let mut noted = self.no_tools_noted.lock().unwrap();
+                if noted.as_deref() != Some(model) {
+                    *noted = Some(model.clone());
+                    self.notice(&format!("[{model} does not support tools; chatting without them]"));
+                }
+                vec![]
+            }
+            _ => defs,
+        }
+    }
+
     /// Run one user turn to completion: call the model, execute any tool
     /// calls it makes, feed results back, repeat until it answers in prose.
     pub async fn turn(&self, session: &mut Session, input: &str) -> Result<()> {
         session.push_user(input);
-        let defs = self.registry.definitions();
+        let defs = self.tool_defs().await;
         // Tool schemas ride along with every request, so they count too.
         let budget = self.config.context_tokens.saturating_sub(estimate_json_tokens(&defs));
 

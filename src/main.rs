@@ -90,7 +90,7 @@ async fn main() -> Result<()> {
     let session = Session::load_or_new(&cli.session, &config.model, &config.system_prompt)?;
     let (events_tx, events) = mpsc::unbounded_channel();
     let client = backend::make(&config)?;
-    let agent = Agent { client, registry: Registry { tools: vec![] }, config, events: events_tx };
+    let agent = Agent::new(client, Registry { tools: vec![] }, config, events_tx);
 
     let one_shot = if cli.prompt.is_empty() {
         None
