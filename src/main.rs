@@ -2,15 +2,16 @@ mod agent;
 mod backend;
 mod config;
 mod events;
+mod gguf;
 #[cfg(feature = "gui")]
 mod gui;
 mod interrupt;
-#[cfg(feature = "local")]
-mod local;
+mod llamacpp;
 mod markdown;
 mod ollama;
 mod session;
 mod shell;
+mod store;
 mod tools;
 mod ui;
 
@@ -33,8 +34,8 @@ struct Cli {
     /// Override the model from config
     #[arg(short, long)]
     model: Option<String>,
-    /// Where models run: `ollama` (default) or `local` (in this process;
-    /// needs a build with `--features local`)
+    /// Where models run: `ollama` (default) or `llamacpp` (a llama-server
+    /// that shuttle starts on a model from Ollama's store)
     #[arg(long)]
     backend: Option<String>,
     /// Override the Ollama host
@@ -137,9 +138,9 @@ async fn main() -> Result<()> {
     // Persist even when nothing was said, so the chosen model is remembered.
     ui.shell.session.save()?;
     ui::set_input_mode(ui::InputMode::Cooked);
-    // Exit here rather than returning: dropping the runtime waits for every
-    // thread it started, and a cancelled local model load may still be
-    // running on one, which would leave `/quit` hanging.
+    // Exit here rather than returning, so nothing still running on the
+    // runtime's threads can hold up `/quit`.
+    llamacpp::stop_all();
     if let Err(e) = result {
         eprintln!("Error: {e:?}");
         std::process::exit(1);

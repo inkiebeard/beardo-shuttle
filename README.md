@@ -1,6 +1,7 @@
 # beardo-shuttle
 
-A small Rust CLI that sits between your terminal and a local Ollama model. It
+A small Rust CLI that sits between your terminal and a local model, run by
+Ollama or by llama.cpp. It
 gives the model tools (files, shell, web), keeps per-session memory on disk, and
 lets you bolt on new integrations with a few lines of config or Rust.
 
@@ -13,9 +14,10 @@ cargo install --path .  # installs `shuttle` into ~/.cargo/bin, which is on PATH
 Re-run it after pulling changes. To build without installing, use
 `cargo build --release` and run `./target/release/shuttle`.
 
-Requires a running Ollama and a model that supports tool calling
-(`qwen3.5:4b` is the default; `mistral-small` also works). `shuttle models`
-lists what's installed.
+Requires a running Ollama, or llama.cpp's `llama-server` (see
+[Running models with llama.cpp](#running-models-with-llamacpp)), and a model
+that supports tool calling (`qwen3.5:4b` is the default; `mistral-small` also
+works). `shuttle models` lists what's installed.
 
 ## Use
 
@@ -81,31 +83,42 @@ its system prompt. Right-click selected text in the transcript to reply
 quoting it, start a new session from it, or copy it. Builds without the
 feature stay terminal-only and small.
 
-## Running models in-process
+## Running models with llama.cpp
 
-By default shuttle talks to an Ollama server. A build with the `local` feature
-can instead run GGUF models inside the shuttle process, through
-[mistral.rs](https://github.com/EricLBuehler/mistral.rs), which applies each
-model's chat template and parses its tool calls:
+Instead of an Ollama server, shuttle can run the models Ollama has pulled with
+llama.cpp's `llama-server`, which it starts and stops itself:
 
 ```
-cargo install --path . --features local
-shuttle --backend local -m qwen3:1.7b
+winget install ggml.llamacpp    # or: brew install llama.cpp
+shuttle --backend llamacpp -m qwen3:1.7b
 ```
 
-`model` is either a path to a `.gguf` file or the name of a model Ollama has
-already pulled; its GGUF is loaded straight from Ollama's store (`OLLAMA_MODELS`
-or `~/.ollama/models`), without the server running. Set `backend = "local"` in
-the config to make it the default. This build is CPU-only; GPU support is a
-mistral.rs feature (`cuda`, `metal`) not yet wired up here. Only one model is
-held in memory at a time. Models that do not support tools are chatted with
-without them on either backend.
+`model` is the name of a model Ollama has pulled (`qwen3:1.7b`,
+`hf.co/user/repo:Q4_K_M`), read straight from Ollama's store (`OLLAMA_MODELS`
+or `~/.ollama/models`), or a path to a `.gguf` file. Ollama itself need not be
+running. llama-server loads it onto the GPU when its build supports one (the
+winget build uses Vulkan), applies the model's own chat template, and parses
+its tool calls and thinking. Set `backend = "llamacpp"` in the config to make
+it the default.
 
-While a model loads, the spinner shows the process's memory and CPU and the
-last line mistral.rs logged, e.g. `loading qwen3:1.7b · 2.1 GB · 13.8 cores ·
-…`. If memory stops changing and the CPU goes idle for 20 seconds it adds
-`no progress for Ns`. A load cannot be cancelled part way, so Ctrl-C during
-one quits shuttle.
+One server runs at a time, on a free port on 127.0.0.1; switching models
+replaces it, and it stops when shuttle exits. Once it is up shuttle prints
+where the model went and the context it got, e.g. `[llama-server ready in 3s:
+qwen3:1.7b, offloaded 29/29 layers to GPU, 32768-token context]`. While it
+starts the spinner shows its latest log line, and while a long prompt is read
+it shows `reading prompt · 12000/21318 tokens`. The server keeps the last
+prompt cached, so later turns only read what is new. Its full output goes to
+`llama-server.log` in shuttle's data directory, and if it fails to start,
+shuttle shows the last lines.
+
+The model's sampling defaults from Ollama (`temperature`, `top_k`, `stop`, ...)
+are applied, and `[options]` overrides them. `num_ctx` becomes the server's
+context size. `llama_server` names the program (default `llama-server` on
+PATH) and `llama_args` adds arguments, e.g. `["--n-gpu-layers", "20"]`.
+
+Some models Ollama ships in a form only Ollama can read (`qwen3.5` at the
+time of writing); llama-server then fails to load them and shuttle says so. A
+GGUF of the same model from Hugging Face usually works.
 
 ## Thinking models
 
@@ -169,7 +182,10 @@ turn when you want to free context without losing the thread.
 `shuttle init` writes `~/Library/Application Support/beardo-shuttle/config.toml`:
 
 ```toml
+backend = "ollama"     # or "llamacpp"
 host = "http://localhost:11434"
+llama_server = "llama-server"
+llama_args = []
 model = "qwen3.5:4b"
 system_prompt = "..."
 context_tokens = 24000
@@ -194,8 +210,8 @@ max_results = 8
 # searxng_url = "http://localhost:8080"
 ```
 
-`idle_timeout_secs` bounds how long Ollama may send *nothing* before the
-shuttle gives up. It only measures silence, so long generations are fine; the
+`idle_timeout_secs` bounds how long the model server may send *nothing* before
+the shuttle gives up, and how long llama-server may take to load a model. It only measures silence, so long generations are fine; the
 default is generous because a cold load of a large model is silent for minutes.
 Without it a wedged connection hangs the session forever.
 

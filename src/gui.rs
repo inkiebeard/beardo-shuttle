@@ -355,7 +355,7 @@ struct State {
     input: String,
     /// A request is running, since when.
     busy: Option<Instant>,
-    status: &'static str,
+    status: String,
     /// Display only: whether thinking sections start open.
     show_thinking: bool,
     snapshot: Snapshot,
@@ -477,7 +477,7 @@ impl App {
     fn quiet(&mut self, cmd: String) {
         if self.state.busy.is_none() {
             self.state.busy = Some(Instant::now());
-            self.state.status = "working";
+            self.state.status = "working".into();
             let _ = self.requests.send(Request::Command { cmd, quiet: true });
         }
     }
@@ -493,11 +493,11 @@ impl App {
         self.state.busy = Some(Instant::now());
         match text.strip_prefix('/') {
             Some(cmd) => {
-                self.state.status = "working";
+                self.state.status = "working".into();
                 let _ = self.requests.send(Request::Command { cmd: cmd.to_string(), quiet: false });
             }
             None => {
-                self.state.status = "waiting for model";
+                self.state.status = "waiting for model".into();
                 let _ = self.requests.send(Request::Prompt(text));
             }
         }
@@ -526,27 +526,27 @@ impl State {
 
     fn on_event(&mut self, event: Event) {
         match event {
-            Event::Request => self.status = "waiting for model",
+            Event::Request => self.status = "waiting for model".into(),
             Event::Thinking(t) => {
-                self.status = "thinking";
+                self.status = "thinking".into();
                 let r = self.live_reply();
                 r.thinking_since.get_or_insert_with(Instant::now);
                 r.thinking.push_str(&t);
             }
             Event::Token(t) => {
-                self.status = "replying";
+                self.status = "replying".into();
                 let r = self.live_reply();
                 r.end_thinking();
                 r.doc.push(&t);
             }
             Event::ResponseEnd => self.end_reply(),
             Event::ToolCall { name, args, confirm } => {
-                self.status = "running tool";
+                self.status = "running tool".into();
                 self.entries.push(Entry::Tool(ToolEntry { name, args, confirm, approval: None, decision: None, failed: None }));
             }
             Event::Confirm { reply, .. } => match self.entries.last_mut() {
                 Some(Entry::Tool(t)) => {
-                    self.status = "waiting for approval";
+                    self.status = "waiting for approval".into();
                     t.approval = Some(reply);
                 }
                 _ => {
@@ -557,7 +557,7 @@ impl State {
                 Some(Entry::Tool(t)) => t.failed = Some(e),
                 _ => self.entries.push(Entry::Error(e)),
             },
-            Event::Status(_) => self.status = "loading model",
+            Event::Status(text) => self.status = text,
             Event::Notice(text) => self.entries.push(Entry::Notice(text)),
         }
     }
@@ -565,7 +565,7 @@ impl State {
     fn on_done(&mut self, done: Done) {
         self.end_reply();
         self.busy = None;
-        self.status = "";
+        self.status.clear();
         // An approval still open belongs to a turn that is over.
         for entry in &mut self.entries {
             if let Entry::Tool(t) = entry {

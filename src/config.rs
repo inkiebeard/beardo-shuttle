@@ -5,10 +5,16 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Where models run: `ollama` (a server at `host`) or `local` (inside
-    /// this process; needs a build with `--features local`).
+    /// Where models run: `ollama` (a server at `host`) or `llamacpp`
+    /// (a `llama-server` that shuttle starts itself).
     pub backend: String,
     pub host: String,
+    /// The `llama-server` program for the llamacpp backend: a name on PATH
+    /// or a full path.
+    pub llama_server: String,
+    /// Extra arguments for `llama-server`, after shuttle's own, e.g.
+    /// `["--n-gpu-layers", "20"]`.
+    pub llama_args: Vec<String>,
     pub model: String,
     pub system_prompt: String,
     /// Approximate context budget in tokens; older turns are dropped past this.
@@ -28,7 +34,8 @@ pub struct Config {
     /// narrower. 0 means always the terminal's width.
     pub wrap_width: usize,
     pub tools: Vec<ExternalTool>,
-    /// Give up if Ollama sends nothing at all for this long. Deliberately
+    /// Give up if the model server sends nothing at all for this long, or
+    /// llama-server takes longer than this to load a model. Deliberately
     /// generous: a cold load of a large model is silent for minutes, while a
     /// wedged connection would otherwise hang the session forever.
     pub idle_timeout_secs: u64,
@@ -186,6 +193,8 @@ impl Default for Config {
         Self {
             backend: "ollama".into(),
             host: "http://localhost:11434".into(),
+            llama_server: "llama-server".into(),
+            llama_args: vec![],
             model: "qwen3.5:4b".into(),
             system_prompt: DEFAULT_SYSTEM.trim().into(),
             context_tokens: 24_000,

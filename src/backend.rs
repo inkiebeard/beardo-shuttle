@@ -1,6 +1,6 @@
 //! What the agent needs from a model provider. `ollama::Client` talks to an
-//! Ollama server; `local::Local` (built with `--features local`) runs GGUF
-//! models inside this process.
+//! Ollama server; `llamacpp::LlamaCpp` runs llama.cpp's `llama-server` on
+//! the models in Ollama's store.
 
 use crate::config::Config;
 use crate::events::Events;
@@ -55,12 +55,8 @@ pub trait Backend: Send + Sync {
 pub fn make(config: &Config) -> Result<Box<dyn Backend>> {
     match config.backend.as_str() {
         "ollama" => Ok(Box::new(Client::new(&config.host, Duration::from_secs(config.idle_timeout_secs)))),
-        #[cfg(feature = "local")]
-        "local" => Ok(Box::new(crate::local::Local::new(config))),
-        #[cfg(not(feature = "local"))]
-        "local" => anyhow::bail!(
-            "this build has no in-process models; reinstall with `cargo install --path . --features local`"
-        ),
-        other => anyhow::bail!("unknown backend `{other}` (expected `ollama` or `local`)"),
+        // `local` was an in-process backend; llama-server replaced it.
+        "llamacpp" | "local" => Ok(Box::new(crate::llamacpp::LlamaCpp::new(config))),
+        other => anyhow::bail!("unknown backend `{other}` (expected `ollama` or `llamacpp`)"),
     }
 }
