@@ -43,6 +43,7 @@ While the model is working you can keep typing: each line you enter is queued
 If a tool is waiting on `run …? [y/N]`, the next line answers it instead.
 A spinner with elapsed time shows while the model is loading or thinking.
 Ctrl-C cancels the current turn; Ctrl-C at the prompt (or Ctrl-D) exits.
+Two Ctrl-Cs within a second always quit at once, whatever is running.
 
 Input handling switches stdin between cooked mode at the prompt and a mode with
 both echo and kernel line editing off during a response, with backspace handled
@@ -99,6 +100,12 @@ the config to make it the default. This build is CPU-only; GPU support is a
 mistral.rs feature (`cuda`, `metal`) not yet wired up here. Only one model is
 held in memory at a time. Models that do not support tools are chatted with
 without them on either backend.
+
+While a model loads, the spinner shows the process's memory and CPU and the
+last line mistral.rs logged, e.g. `loading qwen3:1.7b · 2.1 GB · 13.8 cores ·
+…`. If memory stops changing and the CPU goes idle for 20 seconds it adds
+`no progress for Ns`. A load cannot be cancelled part way, so Ctrl-C during
+one quits shuttle.
 
 ## Thinking models
 

@@ -4,6 +4,7 @@ mod config;
 mod events;
 #[cfg(feature = "gui")]
 mod gui;
+mod interrupt;
 #[cfg(feature = "local")]
 mod local;
 mod markdown;
@@ -87,6 +88,7 @@ async fn main() -> Result<()> {
         return run_cmd(cmd, &config).await;
     }
 
+    interrupt::spawn_watcher();
     let session = Session::load_or_new(&cli.session, &config.model, &config.system_prompt)?;
     let (events_tx, events) = mpsc::unbounded_channel();
     let client = backend::make(&config)?;
@@ -135,7 +137,16 @@ async fn main() -> Result<()> {
     // Persist even when nothing was said, so the chosen model is remembered.
     ui.shell.session.save()?;
     ui::set_input_mode(ui::InputMode::Cooked);
-    result
+    // Exit here rather than returning: dropping the runtime waits for every
+    // thread it started, and a cancelled local model load may still be
+    // running on one, which would leave `/quit` hanging.
+    if let Err(e) = result {
+        eprintln!("Error: {e:?}");
+        std::process::exit(1);
+    }
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    std::process::exit(0)
 }
 
 async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {

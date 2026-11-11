@@ -12,7 +12,7 @@ use crate::ollama::{ChatOptions, FunctionCall, Message, ModelCard, ModelDetails,
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use mistralrs::{
-    ChatCompletionChunkResponse, ChunkChoice, Delta, GgufModelBuilder, Model, RequestBuilder, Response,
+    ChatCompletionChunkResponse, ChunkChoice, Delta, DeviceMapSetting, GgufModelBuilder, Model, RequestBuilder, Response,
     TextMessageRole, Tool, ToolChoice,
 };
 use serde::Deserialize;
@@ -41,12 +41,43 @@ impl Local {
         // Free the old weights before reading the new ones.
         *slot = None;
         let (dir, file) = resolve(name)?;
-        let _ = events.send(Event::Notice(format!("[loading {name} into this process...]")));
-        let model = GgufModelBuilder::new(dir.to_string_lossy(), vec![file])
+        // Dropping the build future does not stop mistral.rs's loader
+        // threads, so Ctrl-C quits the process while this runs.
+        let _uncancellable = crate::interrupt::uncancellable();
+        // Report progress from a task of its own: the build may block the
+        // thread it is polled on.
+        progress::capture_logs();
+        let reporter = {
+            let (name, events) = (name.to_string(), events.clone());
+            progress::AbortOnDrop(tokio::spawn(async move {
+                let mut probe = progress::Probe::new();
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                loop {
+                    tick.tick().await;
+                    if events.send(Event::Status(probe.status(&name))).is_err() {
+                        return;
+                    }
+                }
+            }))
+        };
+        let started = std::time::Instant::now();
+        // This build runs on the CPU only. mistral.rs's automatic device map
+        // refuses any model larger than the RAM free at this instant, which on
+        // a busy machine rejects even a 1 GB model; the OS can page instead.
+        let built = GgufModelBuilder::new(dir.to_string_lossy(), vec![file])
+            .with_force_cpu()
+            .with_device_mapping(DeviceMapSetting::dummy())
             .build()
-            .await
-            .map_err(|e| anyhow!("loading {name}: {e:#}"))?;
-        let model = Arc::new(model);
+            .await;
+        drop(reporter);
+        let model = Arc::new(built.map_err(|e| anyhow!("loading {name}: {e:#}"))?);
+        let _ = events.send(Event::Notice(format!(
+            "[loaded {name} in {}s, {} in memory]",
+            started.elapsed().as_secs(),
+            progress::resident().map_or("?".into(), progress::gb),
+        )));
+        // The notice ended the spinner; the request is still waiting.
+        let _ = events.send(Event::Request);
         *slot = Some((name.to_string(), model.clone()));
         Ok(model)
     }
@@ -330,5 +361,135 @@ impl CallFilter {
     /// Whatever is still held.
     fn finish(&mut self) -> String {
         std::mem::take(&mut self.pending)
+    }
+}
+
+/// What a model load is doing, for the spinner: the process's memory and
+/// CPU, and the last thing mistral.rs logged.
+mod progress {
+    use std::sync::{Mutex, Once};
+    use std::time::{Duration, Instant};
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    use tracing::subscriber::Interest;
+    use tracing::{Level, Metadata};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+    /// Memory flat and CPU idle this long reads as stuck.
+    const STALL: Duration = Duration::from_secs(20);
+
+    /// The latest INFO-or-worse line mistral.rs logged.
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+
+    /// Collect mistral.rs's log lines instead of letting it print them,
+    /// which would scroll through the conversation for the whole session.
+    pub fn capture_logs() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Capture));
+        });
+    }
+
+    struct Capture;
+
+    fn wanted(meta: &Metadata<'_>) -> bool {
+        meta.is_event() && *meta.level() <= Level::INFO && meta.target().starts_with("mistralrs")
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for Capture {
+        fn register_callsite(&self, meta: &'static Metadata<'static>) -> Interest {
+            if wanted(meta) { Interest::always() } else { Interest::never() }
+        }
+
+        fn enabled(&self, meta: &Metadata<'_>, _: Context<'_, S>) -> bool {
+            wanted(meta)
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            let line = message.0.lines().next().unwrap_or("").trim().to_string();
+            if !line.is_empty() {
+                *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+            }
+        }
+    }
+
+    struct Message(String);
+
+    impl tracing::field::Visit for Message {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = value.to_string();
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    pub struct Probe {
+        sys: System,
+        pid: Option<Pid>,
+        memory: u64,
+        /// When memory last moved by more than a megabyte.
+        moved: Instant,
+    }
+
+    impl Probe {
+        pub fn new() -> Self {
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            Self { sys: System::new(), pid: sysinfo::get_current_pid().ok(), memory: 0, moved: Instant::now() }
+        }
+
+        /// One line: `loading qwen3:1.7b · 2.1 GB · 13.8 cores · <log line>`.
+        pub fn status(&mut self, name: &str) -> String {
+            let mut line = format!("loading {name}");
+            if let Some(pid) = self.pid {
+                let kind = ProcessRefreshKind::nothing().with_memory().with_cpu();
+                self.sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), false, kind);
+                if let Some(p) = self.sys.process(pid) {
+                    if p.memory().abs_diff(self.memory) > 1 << 20 {
+                        self.memory = p.memory();
+                        self.moved = Instant::now();
+                    }
+                    // 100 is one core's worth.
+                    let cores = p.cpu_usage() / 100.0;
+                    line += &format!(" · {} · {cores:.1} cores", gb(p.memory()));
+                    let flat = self.moved.elapsed();
+                    if flat >= STALL && cores < 0.2 {
+                        line += &format!(" · no progress for {}s, Ctrl-C quits", flat.as_secs());
+                    }
+                }
+            }
+            if let Some(log) = LAST.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
+                line += " · ";
+                line += log;
+            }
+            line
+        }
+    }
+
+    /// This process's resident memory in bytes.
+    pub fn resident() -> Option<u64> {
+        let pid = sysinfo::get_current_pid().ok()?;
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), false, ProcessRefreshKind::nothing().with_memory());
+        sys.process(pid).map(|p| p.memory())
+    }
+
+    pub fn gb(bytes: u64) -> String {
+        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+    }
+
+    /// Stops the reporter however the load ends, including by being dropped.
+    pub struct AbortOnDrop(pub tokio::task::JoinHandle<()>);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
     }
 }

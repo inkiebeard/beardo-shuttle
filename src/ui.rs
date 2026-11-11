@@ -16,12 +16,12 @@ pub struct Spinner {
     handle: Option<JoinHandle<()>>,
     /// Current label, and whether the spinner has been cleared. Frames are
     /// drawn while holding this lock, so none can land after the clear.
-    state: Arc<Mutex<(&'static str, bool)>>,
+    state: Arc<Mutex<(String, bool)>>,
 }
 
 impl Spinner {
-    pub fn start(label: &'static str) -> Self {
-        let state = Arc::new(Mutex::new((label, false)));
+    pub fn start(label: &str) -> Self {
+        let state = Arc::new(Mutex::new((label.to_string(), false)));
         if !std::io::stderr().is_terminal() {
             return Self { handle: None, state };
         }
@@ -35,7 +35,16 @@ impl Spinner {
                     if st.1 {
                         return;
                     }
-                    eprint!("\r\x1b[2K{GRAY}{} {} {}s{RESET}", FRAMES[i % FRAMES.len()], st.0, started.elapsed().as_secs());
+                    // A line that wraps cannot be redrawn in place, so the
+                    // label gives way to the frame and the seconds.
+                    let secs = started.elapsed().as_secs();
+                    let room = terminal_width().unwrap_or(80).saturating_sub(4 + secs.to_string().len());
+                    let label: String = if st.0.chars().count() > room {
+                        st.0.chars().take(room.saturating_sub(1)).chain(['…']).collect()
+                    } else {
+                        st.0.clone()
+                    };
+                    eprint!("\r\x1b[2K{GRAY}{} {label} {secs}s{RESET}", FRAMES[i % FRAMES.len()]);
                     let _ = std::io::stderr().flush();
                 }
                 i += 1;
@@ -45,8 +54,8 @@ impl Spinner {
         Self { handle: Some(handle), state }
     }
 
-    pub fn set_label(&self, label: &'static str) {
-        self.state.lock().unwrap().0 = label;
+    pub fn set_label(&self, label: &str) {
+        self.state.lock().unwrap().0 = label.to_string();
     }
 
     pub fn stop(mut self) {
@@ -314,6 +323,10 @@ impl TerminalView {
                 let _ = reply.send(false);
             }
             Event::ToolFailed(e) => eprintln!("{}", paint(ERR, &format!("  ✗ {e}"))),
+            Event::Status(text) => match &self.spinner {
+                Some(sp) => sp.set_label(&text),
+                None => self.spinner = Some(Spinner::start(&text)),
+            },
             Event::Notice(text) => {
                 self.end_response();
                 eprintln!("{}", dim(&text));

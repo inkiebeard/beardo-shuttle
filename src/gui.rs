@@ -557,6 +557,7 @@ impl State {
                 Some(Entry::Tool(t)) => t.failed = Some(e),
                 _ => self.entries.push(Entry::Error(e)),
             },
+            Event::Status(_) => self.status = "loading model",
             Event::Notice(text) => self.entries.push(Entry::Notice(text)),
         }
     }

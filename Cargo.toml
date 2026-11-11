@@ -30,10 +30,14 @@ eframe = { version = "0.36", optional = true, default-features = false, features
 
 # Only in builds with `--features local`: in-process inference via mistral.rs.
 mistralrs = { version = "0.8", optional = true }
+# Load progress for local models: mistral.rs's log lines and our own memory.
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["registry", "std"] }
+sysinfo = { version = "0.36", optional = true, default-features = false, features = ["system"] }
 
 [features]
 # Run GGUF models inside this process: `backend = "local"`.
-local = ["dep:mistralrs"]
+local = ["dep:mistralrs", "dep:tracing", "dep:tracing-subscriber", "dep:sysinfo"]
 # A windowed front end: `shuttle --gui`.
 gui = ["dep:eframe"]
 

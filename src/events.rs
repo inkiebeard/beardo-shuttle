@@ -21,6 +21,10 @@ pub enum Event {
     /// it counts as a no.
     Confirm { tool: String, reply: oneshot::Sender<bool> },
     ToolFailed(String),
+    /// What the work before the reply is doing right now, such as a model
+    /// load's progress. Each replaces the last; shown while waiting.
+    #[cfg_attr(not(feature = "local"), allow(dead_code))]
+    Status(String),
     /// Something the user should know that is not part of the reply.
     Notice(String),
 }
