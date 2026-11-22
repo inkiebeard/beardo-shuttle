@@ -32,7 +32,7 @@ shuttle --no-think "..."                         # disable the thinking phase (f
 shuttle sessions | forget <name> | models | init
 ```
 
-REPL commands: `/help /clear /compact /model /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /forget <name> /quit`.
+REPL commands: `/help /clear /compact /rewind /retry /branch /model /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /forget <name> /quit`.
 
 `/model` with no argument prints the current model's card: family, parameter
 count, quantization, maximum context, capabilities, the model's own default
@@ -214,6 +214,29 @@ on disk; before each model call only the oldest turns that don't fit
 rounds are always sent). Reasoning from earlier turns is not kept. Session
 names may contain letters, digits, `-`, `_` and `.`. `/compact` asks the model to summarise the history into one
 turn when you want to free context without losing the thread.
+
+### Rewinding, retrying and branching
+
+Any earlier prompt can be gone back to:
+
+```
+/rewind                  # list this session's prompts, numbered
+/rewind 3                # drop prompt 3 and everything after it
+/retry                   # drop the last prompt and its answer, and send it again
+/retry 3 qwen3:1.7b      # same from prompt 3, switching the session to that model first
+/branch 3                # copy the session up to prompt 3 into a new session and open it
+```
+
+`/rewind` and `/retry` discard what came after the prompt, for good;
+`/branch` leaves the original session as it was, under its own name, and
+opens the copy as `<session>-<n>`. After `/rewind` or `/branch` the prompt's
+text is printed to edit and send again. A model named in `/retry` stays the
+session's model afterwards, as with `/model`. Nothing changes if the prompt
+number or model is wrong.
+
+In the window, each prompt has a `⋯` menu with the same actions: **Edit from
+here** (rewind and put the prompt back in the input), **Retry**, **Retry with
+model** (a list of installed models) and **Branch to a new session**.
 
 ## Config
 

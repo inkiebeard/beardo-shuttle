@@ -76,6 +76,20 @@ enum Request {
     Command { cmd: String, quiet: bool },
     /// Refresh the installed-model list for the picker.
     ListModels,
+    /// Act on prompt `n` of the session, which should still read `expect`.
+    Rewind { n: usize, expect: String, how: How },
+}
+
+/// What to do from a prompt in the transcript.
+#[derive(Clone)]
+enum How {
+    /// Drop it and everything after; put it back in the input.
+    Edit,
+    /// Drop it and everything after and send it again, on this model if one
+    /// is named.
+    Retry(Option<String>),
+    /// Copy the session up to it into a new session and open that.
+    Branch,
 }
 
 /// What the worker sends back.
@@ -96,6 +110,8 @@ enum Done {
     Cleared,
     /// Another session is open: its transcript so far, and notes.
     Opened { entries: Vec<Entry>, notes: Lines },
+    /// The history now ends before a prompt (see `Outcome::Rewound`).
+    Rewound { entries: Vec<Entry>, prompt: String, retry: bool, notes: Lines },
     Quit,
 }
 
@@ -172,14 +188,41 @@ async fn worker(
                 Outcome::Cleared => Done::Cleared,
                 Outcome::Opened(notes) => Done::Opened { entries: transcript_from(&shell.session), notes },
                 Outcome::Quit => Done::Quit,
+                Outcome::Rewound { prompt, retry, notes } => {
+                    Done::Rewound { entries: transcript_from(&shell.session), prompt, retry, notes }
+                }
                 Outcome::Compact => {
                     let result = tokio::select! {
                         res = shell.agent.compact(&mut shell.session) => Some(res),
                         _ = cancel.recv() => None,
                     };
-                    finished(&mut shell, result).await
+                    match finished(&mut shell, result).await {
+                        // Show the history as it now is, so prompts in the
+                        // transcript line up with the session's again.
+                        Done::Turn { error: None, warning } => Done::Opened {
+                            entries: transcript_from(&shell.session),
+                            notes: warning.map(|w| vec![(Tone::Dim, w)]).unwrap_or_default(),
+                        },
+                        other => other,
+                    }
                 }
             },
+            Request::Rewind { n, expect, how } => {
+                let result = match &how {
+                    How::Edit => shell.rewind(Some(n), Some(&expect), None).await,
+                    How::Retry(model) => shell.rewind(Some(n), Some(&expect), model.as_deref()).await,
+                    How::Branch => shell.branch(n, Some(&expect)).await,
+                };
+                match result {
+                    Ok((prompt, notes)) => Done::Rewound {
+                        entries: transcript_from(&shell.session),
+                        prompt,
+                        retry: matches!(how, How::Retry(_)),
+                        notes,
+                    },
+                    Err(e) => Done::Output { lines: vec![(Tone::Error, format!("error: {e:#}"))], quiet: false },
+                }
+            }
         };
         let sent = updates.send(Update::Done(done)).and_then(|_| updates.send(Update::Snapshot(Snapshot::of(&shell))));
         if sent.is_err() {
@@ -390,6 +433,13 @@ struct State {
     transcript_rect: Option<egui::Rect>,
     /// How tall the user has dragged the input panel, if they have.
     input_height: Option<f32>,
+    /// A prompt's menu was used: which prompt, its text, and what to do.
+    rewind_request: Option<(usize, String, How)>,
+    /// A prompt to send as soon as the window is idle (a retry).
+    resend: Option<String>,
+    /// Where the prompts were drawn last frame; a right-click there opens
+    /// the prompt's menu rather than the selected-text one.
+    prompt_rects: Vec<egui::Rect>,
 }
 
 struct App {
@@ -493,6 +543,14 @@ impl App {
             return;
         }
         self.state.input.clear();
+        self.send_text(text);
+    }
+
+    /// Send a prompt or command that isn't (or is no longer) in the input.
+    fn send_text(&mut self, text: String) {
+        if self.state.busy.is_some() {
+            return;
+        }
         self.state.focus_input = true;
         self.state.entries.push(Entry::User(text.clone()));
         self.state.busy = Some(Instant::now());
@@ -599,6 +657,20 @@ impl State {
                 }
                 self.focus_input = true;
             }
+            Done::Rewound { entries, prompt, retry, notes } => {
+                self.entries = entries;
+                if !notes.is_empty() {
+                    self.entries.push(Entry::Output(notes));
+                }
+                if retry {
+                    self.resend = Some(prompt);
+                } else {
+                    // Back in the input to change and send.
+                    self.input = prompt;
+                    self.caret_to_end = true;
+                    self.focus_input = true;
+                }
+            }
             Done::Quit => self.quit = true,
         }
     }
@@ -607,6 +679,16 @@ impl State {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.pump();
+        if let Some(prompt) = self.state.resend.take() {
+            self.send_text(prompt);
+        }
+        if let Some((n, expect, how)) = self.state.rewind_request.take() {
+            if self.state.busy.is_none() {
+                self.state.busy = Some(Instant::now());
+                self.state.status = "working".into();
+                let _ = self.requests.send(Request::Rewind { n, expect, how });
+            }
+        }
         if self.state.quit {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -683,7 +765,8 @@ impl App {
         let clicked_at = ctx.input(|i| i.pointer.secondary_clicked().then(|| i.pointer.interact_pos()).flatten());
         let Some(at) = clicked_at else { return };
         let has_selection = ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
-        if has_selection && self.state.transcript_rect.is_some_and(|r| r.contains(at)) {
+        let on_prompt = self.state.prompt_rects.iter().any(|r| r.contains(at));
+        if has_selection && !on_prompt && self.state.transcript_rect.is_some_and(|r| r.contains(at)) {
             self.grab.request(&ctx);
             self.state.menu_requested_at = Some(at);
             ctx.request_repaint();
@@ -1033,14 +1116,53 @@ fn set_style(ctx: &egui::Context) {
 
 fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
     let show_thinking = state.show_thinking;
+    let idle = state.busy.is_none();
+    let models: Vec<String> = match &state.models {
+        Some(Ok(rows)) => rows.iter().map(|r| r.name.clone()).collect(),
+        _ => vec![],
+    };
+    let current = state.snapshot.model.clone();
+    // Prompts are numbered as the session numbers them. Commands typed here
+    // show in the transcript too, but are not part of its history.
+    let mut prompt_no = 0;
+    let mut picked = None;
+    let mut prompt_rects = vec![];
     for (i, entry) in state.entries.iter_mut().enumerate() {
         match entry {
             Entry::User(text) => {
                 ui.add_space(8.0);
-                ui.horizontal_top(|ui| {
+                let number = (!text.starts_with('/')).then(|| {
+                    prompt_no += 1;
+                    prompt_no
+                });
+                // Where the prompt's text starts, right of its `⋯` button.
+                let mut text_left = None;
+                let row = ui.horizontal_top(|ui| {
+                    if let Some(n) = number {
+                        let menu = ui.menu_button("⋯", |ui| prompt_actions(ui, idle, &models, &current, text));
+                        text_left = Some(menu.response.rect.right() + 1.0);
+                        menu.response.on_hover_text(format!("prompt {n}: edit, retry or branch from here (or right-click it)"));
+                        if let Some(Some(how)) = menu.inner {
+                            picked = Some((n, text.clone(), how));
+                        }
+                    }
                     ui.label(RichText::new("›").color(USER_COLOR).strong());
                     ui.add(Label::new(RichText::new(text.as_str()).color(USER_COLOR)).wrap_mode(TextWrapMode::Wrap));
                 });
+                // Right-clicking a prompt opens the same actions. The area
+                // starts after the `⋯`, which would otherwise lose its clicks
+                // to it.
+                if let Some(n) = number {
+                    let mut rect = row.response.rect;
+                    rect.min.x = text_left.unwrap_or(rect.min.x);
+                    prompt_rects.push(rect);
+                    let hit = ui.interact(rect, egui::Id::new(("prompt_row", i)), egui::Sense::click());
+                    let mut chosen = None;
+                    hit.context_menu(|ui| chosen = prompt_actions(ui, idle, &models, &current, text));
+                    if let Some(how) = chosen {
+                        picked = Some((n, text.clone(), how));
+                    }
+                }
             }
             Entry::Output(lines) => draw_output(ui, lines),
             Entry::Reply(reply) => draw_reply(ui, i, reply, show_thinking),
@@ -1053,6 +1175,43 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
             }
         }
     }
+    state.prompt_rects = prompt_rects;
+    if picked.is_some() {
+        state.rewind_request = picked;
+    }
+}
+
+/// What can be done from a prompt, as menu items: shown by the `⋯` beside
+/// it and by right-clicking it. Returns the choice made this frame. The
+/// history-changing ones are disabled while a turn runs.
+fn prompt_actions(ui: &mut egui::Ui, idle: bool, models: &[String], current: &str, text: &str) -> Option<How> {
+    let mut choice = None;
+    let mut item = |ui: &mut egui::Ui, label: &str, hint: &str, how: How| {
+        if ui.add_enabled(idle, egui::Button::new(label)).on_hover_text(hint).clicked() {
+            choice = Some(how);
+            ui.close();
+        }
+    };
+    item(ui, "✏ Edit from here", "Drop this prompt and everything after it, and put it back in the input", How::Edit);
+    item(ui, "⟳ Retry", "Drop this prompt and everything after it, and send it again", How::Retry(None));
+    ui.add_enabled_ui(idle, |ui| {
+        ui.menu_button("⟳ Retry with model", |ui| {
+            if models.is_empty() {
+                ui.label(RichText::new("no models listed").weak());
+            }
+            for m in models {
+                let label = if crate::ollama::same_model(m, current) { format!("{m} (current)") } else { m.clone() };
+                item(ui, &label, "Switch this session to it, drop this prompt and everything after it, and send it again", How::Retry(Some(m.clone())));
+            }
+        });
+    });
+    item(ui, "⎇ Branch to a new session", "Copy the session up to this prompt into a new session, leaving this one as it is", How::Branch);
+    ui.separator();
+    if ui.button("📋 Copy prompt").clicked() {
+        ui.ctx().copy_text(text.to_string());
+        ui.close();
+    }
+    choice
 }
 
 /// A session name from the first few words of `text`, unused so far.

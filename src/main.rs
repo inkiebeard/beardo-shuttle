@@ -408,6 +408,18 @@ impl Repl {
                     println!();
                 }
             }
+            Outcome::Rewound { prompt, retry, notes } => {
+                print_lines(&notes);
+                if retry {
+                    // Shown as if typed again, then sent.
+                    println!("{}{prompt}{}", ui::prompt_prefix(), ui::RESET);
+                    return self.run_turn(&prompt).await;
+                }
+                // The terminal can't put it back in the input line, so show
+                // it in full to copy, edit and send.
+                println!("{}", ui::dim("the prompt was:"));
+                println!("{}", ui::paint(ui::USER, &prompt));
+            }
         }
         Ok(Flow::Continue)
     }

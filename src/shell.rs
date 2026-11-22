@@ -14,6 +14,11 @@ pub const HELP: &str = "\
 /help              this message
 /clear             wipe this session's history
 /compact           summarise history into one turn to free context
+/rewind            list this session's prompts, numbered
+/rewind <n>        drop prompt n and everything after it
+/retry [n] [model] drop prompt n (default: the last) and after, then send it
+                   again, on another model if one is named
+/branch <n>        copy this session up to prompt n into a new session
 /model             show the current model's card
 /model --list      list installed models and their capabilities
 /model <name>      switch model
@@ -67,6 +72,11 @@ pub enum Outcome {
     /// Summarise the history. The front end runs `agent.compact`, since the
     /// summary streams through events like a reply.
     Compact,
+    /// The history now ends just before a prompt, here or in a new branch
+    /// session; `prompt` is that prompt's text. With `retry` the front end
+    /// sends it again now (a turn streams, like /compact); without, it hands
+    /// the text back for editing.
+    Rewound { prompt: String, retry: bool, notes: Lines },
     Quit,
 }
 
@@ -230,6 +240,79 @@ impl Shell {
         ))
     }
 
+    /// Use another model from now on, in this session. Fails, changing
+    /// nothing, if the backend doesn't have it.
+    pub async fn switch_model(&mut self, name: &str) -> Result<Lines> {
+        let card = self.agent.client.show(name).await?;
+        let mut lines = Lines::new();
+        if !card.supports_tools() && !self.agent.registry.names().is_empty() {
+            lines.push((Tone::Dim, "note: this model does not advertise tool support".into()));
+        }
+        self.agent.config.model = name.to_string();
+        self.session.model = name.to_string();
+        self.session.save()?;
+        // A different model loads with its own window.
+        self.context_checked = false;
+        lines.push((Tone::Normal, format!("model: {name}")));
+        Ok(lines)
+    }
+
+    /// Drop prompt `n` (the last if None) and everything after it, switching
+    /// to `model` first if one is given. Returns the prompt's text. Checks
+    /// everything before changing anything: a bad number, a stale `expect`
+    /// or an unknown model leaves the session as it was.
+    pub async fn rewind(&mut self, n: Option<usize>, expect: Option<&str>, model: Option<&str>) -> Result<(String, Lines)> {
+        let n = n.unwrap_or_else(|| self.session.prompts().len());
+        self.session.check_prompt(n, expect)?;
+        let mut notes = Lines::new();
+        if let Some(model) = model {
+            notes.extend(self.switch_model(model).await?);
+        }
+        let before = self.session.messages.len();
+        let prompt = self.session.rewind_to(n, expect)?;
+        self.session.save()?;
+        let dropped = before - self.session.messages.len();
+        notes.push((Tone::Dim, format!("rewound to before prompt {n} ({dropped} messages dropped)")));
+        Ok((prompt, notes))
+    }
+
+    /// Copy this session up to (not including) prompt `n` into a new
+    /// session and switch to it. This session is left as it is. Returns the
+    /// prompt's text.
+    pub async fn branch(&mut self, n: usize, expect: Option<&str>) -> Result<(String, Lines)> {
+        let from = self.session.name.clone();
+        let taken: Vec<String> = Session::list()?.into_iter().map(|(name, _)| name).collect();
+        let base = format!("{from}-{n}");
+        let mut name = base.clone();
+        let mut k = 2;
+        while name == from || taken.contains(&name) {
+            name = format!("{base}-{k}");
+            k += 1;
+        }
+        let (mut branch, prompt) = self.session.branch_before(n, expect, &name)?;
+        branch.save()?;
+        let mut notes = self.open_session(&name).await?;
+        notes.insert(0, (Tone::Dim, format!("branched `{from}` before prompt {n} into session `{name}`")));
+        Ok((prompt, notes))
+    }
+
+    /// Every prompt in this session, numbered for /rewind, /retry and /branch.
+    fn prompt_list(&self) -> Lines {
+        let prompts = self.session.prompts();
+        if prompts.is_empty() {
+            return say(Tone::Dim, "no prompts in this session yet");
+        }
+        let mut lines: Lines =
+            prompts.iter().enumerate().map(|(i, p)| (Tone::Normal, format!("{:>3}  {}", i + 1, first_line(p)))).collect();
+        lines.push((
+            Tone::Dim,
+            "/rewind <n> drops prompt n and everything after it · /retry <n> [model] sends it again · \
+             /branch <n> copies the session up to it into a new one"
+                .into(),
+        ));
+        lines
+    }
+
     /// Run a slash command (without its `/`). Failures come back as error
     /// lines, so a bad command never ends the session.
     pub async fn command(&mut self, cmd: &str) -> Outcome {
@@ -254,22 +337,33 @@ impl Shell {
             ("help", _) => say(Tone::Normal, HELP),
             ("model", None) => model_card(&*self.agent.client, &self.agent.config.model).await?,
             ("model", Some("--list" | "-l" | "list")) => model_list(&*self.agent.client, &self.agent.config.model).await?,
-            ("model", Some(name)) => match self.agent.client.show(name).await {
-                Ok(card) => {
-                    let mut lines = Lines::new();
-                    if !card.supports_tools() && !self.agent.registry.names().is_empty() {
-                        lines.push((Tone::Dim, "note: this model does not advertise tool support".into()));
-                    }
-                    self.agent.config.model = name.to_string();
-                    self.session.model = name.to_string();
-                    self.session.save()?;
-                    // A different model loads with its own window.
-                    self.context_checked = false;
-                    lines.push((Tone::Normal, format!("model: {name}")));
-                    lines
-                }
+            ("model", Some(name)) => match self.switch_model(name).await {
+                Ok(lines) => lines,
                 Err(e) => say(Tone::Error, format!("cannot switch: {e:#}")),
             },
+            ("rewind", None) => self.prompt_list(),
+            ("rewind", Some(arg)) => {
+                let (prompt, notes) = self.rewind(Some(prompt_number(arg)?), None, None).await?;
+                return Ok(Outcome::Rewound { prompt, retry: false, notes });
+            }
+            ("retry", arg) => {
+                // `/retry`, `/retry 3`, `/retry 3 qwen3:1.7b` or `/retry qwen3:1.7b`.
+                let mut words = arg.unwrap_or("").split_whitespace();
+                let (n, model) = match words.next() {
+                    Some(w) if w.parse::<usize>().is_ok() => (Some(prompt_number(w)?), words.next()),
+                    other => (None, other),
+                };
+                if words.next().is_some() {
+                    anyhow::bail!("usage: /retry [n] [model]");
+                }
+                let (prompt, notes) = self.rewind(n, None, model).await?;
+                return Ok(Outcome::Rewound { prompt, retry: true, notes });
+            }
+            ("branch", None) => say(Tone::Error, "usage: /branch <n>; /rewind lists the prompts"),
+            ("branch", Some(arg)) => {
+                let (prompt, notes) = self.branch(prompt_number(arg)?, None).await?;
+                return Ok(Outcome::Rewound { prompt, retry: false, notes });
+            }
             ("config", _) => say(Tone::Normal, toml::to_string_pretty(&self.agent.config)?.trim_end()),
             ("set", None) if self.session.settings.is_empty() => say(Tone::Dim, "no session settings; /set <key> <value>"),
             ("set", None) => self.session.settings.iter().map(|(k, v)| (Tone::Normal, format!("{k} = {v}"))).collect(),
@@ -333,6 +427,23 @@ impl Shell {
         };
         Ok(Outcome::Show(lines))
     }
+}
+
+fn prompt_number(arg: &str) -> Result<usize> {
+    arg.trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("`{arg}` is not a prompt number; /rewind lists them"))
+}
+
+/// A prompt's first line, clipped, with `…` if anything was left out.
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("");
+    let cut = line.floor_char_boundary(90);
+    let mut out = line[..cut].to_string();
+    if cut < line.len() || text.trim_end().lines().count() > 1 {
+        out.push('…');
+    }
+    out
 }
 
 /// A model's details, and the window it is loaded with if it is resident.

@@ -139,6 +139,66 @@ impl Session {
         self.messages.truncate(1);
     }
 
+    /// The text of every prompt, oldest first. Prompt `n` in the methods
+    /// below is 1-based in this list.
+    pub fn prompts(&self) -> Vec<&str> {
+        self.messages.iter().filter(|m| m.role == Role::User).map(|m| m.content.as_str()).collect()
+    }
+
+    /// Where prompt `n` sits in the history. With `expect`, also check it
+    /// still says that, so a front end showing a stale transcript can't
+    /// rewind to the wrong place.
+    fn prompt_index(&self, n: usize, expect: Option<&str>) -> Result<usize> {
+        let users: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == Role::User)
+            .map(|(i, _)| i)
+            .collect();
+        if users.is_empty() {
+            bail!("there are no prompts in this session yet");
+        }
+        let Some(&index) = n.checked_sub(1).and_then(|k| users.get(k)) else {
+            bail!("there is no prompt {n}; this session has {}", users.len());
+        };
+        if expect.is_some_and(|e| self.messages[index].content != e) {
+            bail!("the transcript no longer matches the session; reopen the session and try again");
+        }
+        Ok(index)
+    }
+
+    /// Check prompt `n` exists (and says `expect`), changing nothing.
+    pub fn check_prompt(&self, n: usize, expect: Option<&str>) -> Result<()> {
+        self.prompt_index(n, expect).map(|_| ())
+    }
+
+    /// Drop prompt `n` and everything after it, returning its text.
+    pub fn rewind_to(&mut self, n: usize, expect: Option<&str>) -> Result<String> {
+        let index = self.prompt_index(n, expect)?;
+        let text = self.messages[index].content.clone();
+        self.messages.truncate(index);
+        Ok(text)
+    }
+
+    /// A new session named `name` holding this one's history up to (not
+    /// including) prompt `n`, with the same model and settings, and prompt
+    /// `n`'s text. This session is left as it is.
+    pub fn branch_before(&self, n: usize, expect: Option<&str>, name: &str) -> Result<(Session, String)> {
+        path_for(name)?;
+        let index = self.prompt_index(n, expect)?;
+        let now = Utc::now();
+        let branch = Session {
+            name: name.to_string(),
+            model: self.model.clone(),
+            created: now,
+            updated: now,
+            messages: self.messages[..index].to_vec(),
+            settings: self.settings.clone(),
+        };
+        Ok((branch, self.messages[index].content.clone()))
+    }
+
     /// Replace everything after the system prompt with a single summary turn.
     pub fn replace_history_with_summary(&mut self, summary: &str) {
         self.messages.truncate(1);
@@ -231,6 +291,59 @@ mod tests {
         let w = s.window(50);
         assert!(w.iter().skip(1).all(|m| m.role != Role::Tool));
         assert_eq!(w.last().unwrap().role, Role::User);
+    }
+
+    /// sys, then three exchanges; the second uses a tool.
+    fn three_turns() -> Session {
+        let mut s = Session::new("t", "m", "sys");
+        s.push_user("first");
+        s.push(Message::new(Role::Assistant, "one"));
+        s.push_user("second");
+        let mut call = msg(Role::Assistant, 0);
+        call.tool_calls.push(ToolCall {
+            function: FunctionCall { name: "read_file".into(), arguments: serde_json::json!({}) },
+        });
+        s.push(call);
+        s.push(Message::tool_result("read_file", "contents"));
+        s.push(Message::new(Role::Assistant, "two"));
+        s.push_user("third");
+        s.push(Message::new(Role::Assistant, "three"));
+        s
+    }
+
+    #[test]
+    fn rewinding_drops_the_prompt_and_everything_after_it() {
+        let mut s = three_turns();
+        assert_eq!(s.prompts(), ["first", "second", "third"]);
+        assert_eq!(s.rewind_to(2, None).unwrap(), "second");
+        // System turn, first prompt and its answer remain.
+        assert_eq!(s.messages.len(), 3);
+        assert_eq!(s.prompts(), ["first"]);
+        assert_eq!(s.messages.last().unwrap().content, "one");
+    }
+
+    #[test]
+    fn rewinding_refuses_bad_numbers_and_stale_transcripts() {
+        let mut s = three_turns();
+        assert!(s.rewind_to(0, None).is_err());
+        assert!(s.rewind_to(4, None).unwrap_err().to_string().contains("has 3"));
+        assert!(s.rewind_to(2, Some("not what it says")).is_err());
+        assert_eq!(s.messages.len(), 9, "a refused rewind changes nothing");
+        assert_eq!(s.rewind_to(3, Some("third")).unwrap(), "third");
+        assert!(Session::new("t", "m", "sys").rewind_to(1, None).is_err());
+    }
+
+    #[test]
+    fn branching_copies_history_before_the_prompt_and_leaves_the_original() {
+        let mut s = three_turns();
+        s.settings.insert("think".into(), serde_json::json!(false));
+        let (b, text) = s.branch_before(3, Some("third"), "t-3").unwrap();
+        assert_eq!(text, "third");
+        assert_eq!((b.name.as_str(), b.model.as_str()), ("t-3", "m"));
+        assert_eq!(b.prompts(), ["first", "second"]);
+        assert_eq!(b.settings, s.settings);
+        assert_eq!(s.messages.len(), 9);
+        assert!(s.branch_before(1, None, "../escape").is_err());
     }
 
     #[test]
