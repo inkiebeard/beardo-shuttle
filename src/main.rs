@@ -13,6 +13,7 @@ mod session;
 mod shell;
 mod store;
 mod tools;
+mod tts;
 mod ui;
 
 use agent::Agent;
@@ -75,6 +76,15 @@ enum Cmd {
     Init,
     /// Invoke one tool directly with JSON arguments, for testing
     Tool { name: String, args: Option<String> },
+    /// Read text aloud with Piper, as the window does (tts.* settings apply)
+    #[cfg(feature = "gui")]
+    Say {
+        /// What to say; "-" reads stdin
+        text: Vec<String>,
+        /// List the voices Piper can use instead
+        #[arg(long)]
+        voices: bool,
+    },
 }
 
 #[tokio::main]
@@ -185,6 +195,32 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
         Cmd::Init => {
             let path = Config::write_default()?;
             println!("wrote {}", path.display());
+        }
+        #[cfg(feature = "gui")]
+        Cmd::Say { text, voices } => {
+            let piper = tts::find_piper(&config.tts.piper)?;
+            if voices {
+                println!("piper: {}", piper.display());
+                let all = tts::voices(Some(&piper));
+                let chosen = tts::find_voice(&config.tts.voice, &all).ok();
+                for v in &all {
+                    let mark = if chosen.as_ref() == Some(v) { "*" } else { " " };
+                    let note = if v.single_char_phonemes { "" } else { "  (needs a newer Piper than the 2023 release)" };
+                    println!("{mark} {:<36} {} Hz{note}", v.name, v.sample_rate);
+                }
+                return Ok(());
+            }
+            let text = if text == ["-"] { std::io::read_to_string(std::io::stdin())? } else { text.join(" ") };
+            let speaker = tts::Speaker::new();
+            speaker.speak(&text, &config.tts);
+            let started = std::time::Instant::now();
+            while speaker.is_speaking() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if let Some(e) = speaker.take_error() {
+                anyhow::bail!("{e}");
+            }
+            eprintln!("{}", ui::dim(&format!("[spoke for {:.1}s]", started.elapsed().as_secs_f32())));
         }
     }
     Ok(())

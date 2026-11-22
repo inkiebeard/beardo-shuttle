@@ -39,6 +39,8 @@ pub struct Config {
     pub mcp_servers: Vec<McpServerConfig>,
     /// Limits on what `fetch_url` may reach and when it asks first.
     pub web: WebConfig,
+    /// Reading replies aloud with Piper, in the window.
+    pub tts: TtsConfig,
     /// Give up if the model server sends nothing at all for this long, or
     /// llama-server takes longer than this to load a model. Deliberately
     /// generous: a cold load of a large model is silent for minutes, while a
@@ -127,6 +129,27 @@ pub struct WebConfig {
 impl Default for WebConfig {
     fn default() -> Self {
         Self { fetch_confirm: FetchConfirm::Queries, allow_private_hosts: false }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TtsConfig {
+    /// The Piper program, or the folder holding it. Empty: a `piper` folder
+    /// beside shuttle, then in shuttle's data directory, then PATH.
+    pub piper: String,
+    /// A voice's name (`en_GB-cori-high`) or the path to its `.onnx`.
+    /// Empty: the first voice found beside Piper.
+    pub voice: String,
+    /// Speaking rate: 1.0 is the voice's own, 1.25 a quarter faster.
+    pub speed: f32,
+    /// Read each reply aloud when it finishes.
+    pub auto_read: bool,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self { piper: String::new(), voice: String::new(), speed: 1.0, auto_read: false }
     }
 }
 
@@ -277,6 +300,7 @@ impl Default for Config {
             tools: vec![],
             mcp_servers: vec![],
             web: WebConfig::default(),
+            tts: TtsConfig::default(),
             idle_timeout_secs: 600,
             // Must cover context_tokens: Ollama's own default window is far
             // smaller and it silently truncates anything past it.

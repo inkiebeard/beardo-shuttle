@@ -83,6 +83,54 @@ its system prompt. Right-click selected text in the transcript to reply
 quoting it, start a new session from it, or copy it. Builds without the
 feature stay terminal-only and small.
 
+### Reading aloud
+
+The window can read replies aloud with [Piper](https://github.com/rhasspy/piper),
+an offline neural text-to-speech program. Each reply gets a `🔊 read aloud`
+button, `⏹ stop reading` appears in the top bar while it speaks, and with
+`tts.auto_read` on, every reply is read as it finishes. Code blocks, rules and
+link targets are skipped; tables are read row by row. Speech starts after the
+first sentence rather than waiting for the whole reply.
+
+Piper is side-loaded, not built in, so any platform's release works. shuttle
+looks for it in this order:
+
+1. `tts.piper`, if set: the program or the folder holding it
+2. a `piper` folder beside the shuttle program, for shipping the two together
+3. a `piper` folder in shuttle's data directory (`%LOCALAPPDATA%\beardo-shuttle`
+   on Windows, `~/Library/Application Support/beardo-shuttle` on macOS,
+   `$XDG_DATA_HOME/beardo-shuttle` on Linux)
+4. `piper` on PATH
+
+Unpack a [Piper release](https://github.com/rhasspy/piper/releases/tag/2023.11.14-2)
+into one of those so that `piper/piper` (`piper\piper.exe` on Windows) sits
+beside its libraries and `espeak-ng-data`, then put voices from
+[piper-voices](https://huggingface.co/rhasspy/piper-voices) in `piper/voices/`.
+Each voice is an `.onnx` file with its `.onnx.json`, both needed.
+
+The 2023 Piper release reads only voices exported in Piper's older format.
+Several voices have since been re-exported in a newer one that it rejects
+(`en_GB-alba-medium`, `en_GB-cori-medium`, `en_GB-jenny_dioco-medium` and
+`en_GB-vctk-medium` among them). `shuttle say --voices` marks them. Voices that
+work with it include `en_GB-cori-high`, `en_GB-alan-medium`,
+`en_GB-northern_english_male-medium` and `en_US-lessac-medium`.
+
+```toml
+[tts]
+piper = ""             # empty: search as above
+voice = ""             # a voice's name (en_GB-cori-high) or .onnx path; empty: the first found
+speed = 1.0            # 1.25 is a quarter faster
+auto_read = false
+```
+
+All four can be changed per session with `/set` or in the settings panel.
+`shuttle say "some text"` reads text aloud from the command line with the same
+settings, and `shuttle say --voices` lists the voices found, marking the one
+in use. Both need a build with the `gui` feature.
+
+Playback uses the system's default audio output. Building on Linux needs the
+ALSA development package (`libasound2-dev` or `alsa-lib-devel`).
+
 ## Running models with llama.cpp
 
 Instead of an Ollama server, shuttle can run the models Ollama has pulled with

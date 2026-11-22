@@ -59,7 +59,8 @@ pub fn run(shell: Shell, events: mpsc::UnboundedReceiver<Event>) -> Result<()> {
                 cc.egui_ctx.add_plugin(grab.clone());
                 runtime.spawn(worker(shell, request_rx, cancel_rx, updates_tx, cc.egui_ctx.clone()));
                 let _ = requests.send(Request::ListModels);
-                Ok(Box::new(App { state: app_state, events, updates, requests, cancel, grab }))
+                let speaker = crate::tts::Speaker::new();
+                Ok(Box::new(App { state: app_state, events, updates, requests, cancel, grab, speaker }))
             }),
         )
     })
@@ -96,8 +97,9 @@ enum How {
 enum Update {
     /// A prompt or command finished.
     Done(Done),
-    /// The shell's state, after every request.
-    Snapshot(Snapshot),
+    /// The shell's state, after every request. Boxed: it is far bigger than
+    /// the other updates.
+    Snapshot(Box<Snapshot>),
     Models(Result<Vec<ModelRow>, String>),
 }
 
@@ -124,6 +126,8 @@ struct Snapshot {
     settings: Vec<Setting>,
     /// Saved sessions, most recent first, with when each was last used.
     sessions: Vec<(String, String)>,
+    /// How replies are read aloud.
+    tts: crate::config::TtsConfig,
 }
 
 impl Snapshot {
@@ -140,6 +144,7 @@ impl Snapshot {
             show_thinking: shell.agent.config.show_thinking,
             settings: shell.settings(),
             sessions: sessions.into_iter().map(|(t, n)| (n, t.with_timezone(&chrono::Local).format("%b %d %H:%M").to_string())).collect(),
+            tts: shell.agent.config.tts.clone(),
         }
     }
 }
@@ -224,7 +229,7 @@ async fn worker(
                 }
             }
         };
-        let sent = updates.send(Update::Done(done)).and_then(|_| updates.send(Update::Snapshot(Snapshot::of(&shell))));
+        let sent = updates.send(Update::Done(done)).and_then(|_| updates.send(Update::Snapshot(Box::new(Snapshot::of(&shell)))));
         if sent.is_err() {
             break;
         }
@@ -259,6 +264,8 @@ struct Reply {
     thinking_since: Option<Instant>,
     thought_for: Option<u64>,
     doc: Doc,
+    /// The reply's Markdown as it arrived, for reading aloud.
+    source: String,
     /// Still receiving this response.
     live: bool,
 }
@@ -372,7 +379,7 @@ fn transcript_from(session: &Session) -> Vec<Entry> {
                     doc.push(&m.content);
                     doc.finish();
                     let thinking = m.thinking.clone().unwrap_or_default();
-                    entries.push(Entry::Reply(Reply { thinking, doc, ..Default::default() }));
+                    entries.push(Entry::Reply(Reply { thinking, doc, source: m.content.clone(), ..Default::default() }));
                 }
                 for call in &m.tool_calls {
                     entries.push(Entry::Tool(ToolEntry {
@@ -440,6 +447,12 @@ struct State {
     /// Where the prompts were drawn last frame; a right-click there opens
     /// the prompt's menu rather than the selected-text one.
     prompt_rects: Vec<egui::Rect>,
+    /// The reply being read aloud, by its place in `entries`.
+    speaking_entry: Option<usize>,
+    /// A reply's read-aloud button was pressed.
+    speech_request: Option<usize>,
+    /// A turn just finished; read its reply if auto-read is on.
+    auto_read_pending: bool,
 }
 
 struct App {
@@ -449,6 +462,8 @@ struct App {
     requests: mpsc::UnboundedSender<Request>,
     cancel: mpsc::UnboundedSender<()>,
     grab: SelectionGrab,
+    /// Reads replies aloud.
+    speaker: crate::tts::Speaker,
 }
 
 /// Captures the transcript's selected text. egui only assembles a label
@@ -520,7 +535,7 @@ impl App {
                     if snapshot.show_thinking != self.state.snapshot.show_thinking {
                         self.state.show_thinking = snapshot.show_thinking;
                     }
-                    self.state.snapshot = snapshot;
+                    self.state.snapshot = *snapshot;
                 }
                 Update::Models(models) => self.state.models = Some(models),
             }
@@ -601,6 +616,7 @@ impl State {
                 let r = self.live_reply();
                 r.end_thinking();
                 r.doc.push(&t);
+                r.source.push_str(&t);
             }
             Event::ResponseEnd => self.end_reply(),
             Event::ToolCall { name, args, confirm, preview } => {
@@ -629,6 +645,10 @@ impl State {
         self.end_reply();
         self.busy = None;
         self.status.clear();
+        // The transcript may be rebuilt below, which moves its entries.
+        if matches!(done, Done::Cleared | Done::Opened { .. } | Done::Rewound { .. }) {
+            self.speaking_entry = None;
+        }
         // An approval still open belongs to a turn that is over.
         for entry in &mut self.entries {
             if let Entry::Tool(t) = entry {
@@ -637,6 +657,7 @@ impl State {
         }
         match done {
             Done::Turn { error, warning } => {
+                self.auto_read_pending = error.is_none();
                 self.entries.extend(error.map(Entry::Error));
                 self.entries.extend(warning.map(Entry::Notice));
             }
@@ -689,6 +710,7 @@ impl eframe::App for App {
                 let _ = self.requests.send(Request::Rewind { n, expect, how });
             }
         }
+        self.read_aloud(ui.ctx());
         if self.state.quit {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -731,6 +753,41 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Start or stop reading as asked, and keep the buttons in step with
+    /// what the speaker is doing.
+    fn read_aloud(&mut self, ctx: &egui::Context) {
+        let state = &mut self.state;
+        let reply_text = |entries: &[Entry], i: usize| match entries.get(i) {
+            Some(Entry::Reply(r)) if !r.source.trim().is_empty() => Some(r.source.clone()),
+            _ => None,
+        };
+        if let Some(i) = state.speech_request.take() {
+            if state.speaking_entry == Some(i) && self.speaker.is_speaking() {
+                self.speaker.stop();
+                state.speaking_entry = None;
+            } else if let Some(text) = reply_text(&state.entries, i) {
+                self.speaker.speak(&text, &state.snapshot.tts);
+                state.speaking_entry = Some(i);
+            }
+        }
+        if std::mem::take(&mut state.auto_read_pending) && state.snapshot.tts.auto_read {
+            let last = state.entries.iter().rposition(|e| matches!(e, Entry::Reply(r) if !r.source.trim().is_empty()));
+            if let Some(text) = last.and_then(|i| reply_text(&state.entries, i)) {
+                self.speaker.speak(&text, &state.snapshot.tts);
+                state.speaking_entry = last;
+            }
+        }
+        if let Some(e) = self.speaker.take_error() {
+            state.entries.push(Entry::Error(format!("read aloud: {e}")));
+        }
+        if self.speaker.is_speaking() {
+            // Nothing else wakes the window when playback ends.
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else {
+            state.speaking_entry = None;
+        }
+    }
+
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.toggle_value(&mut self.state.show_sessions, "☰").on_hover_text("Sessions");
@@ -745,6 +802,10 @@ impl App {
                     self.send();
                 }
                 ui.checkbox(&mut self.state.show_thinking, "show thinking");
+                if self.speaker.is_speaking() && ui.button("⏹ stop reading").clicked() {
+                    self.speaker.stop();
+                    self.state.speaking_entry = None;
+                }
                 if let Some(since) = self.state.busy {
                     ui.label(RichText::new(format!("{} {}s", self.state.status, since.elapsed().as_secs())).weak());
                     ui.add(egui::Spinner::new());
@@ -1127,6 +1188,8 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
     let mut prompt_no = 0;
     let mut picked = None;
     let mut prompt_rects = vec![];
+    let speaking = state.speaking_entry;
+    let mut speech = None;
     for (i, entry) in state.entries.iter_mut().enumerate() {
         match entry {
             Entry::User(text) => {
@@ -1165,7 +1228,15 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
                 }
             }
             Entry::Output(lines) => draw_output(ui, lines),
-            Entry::Reply(reply) => draw_reply(ui, i, reply, show_thinking),
+            Entry::Reply(reply) => {
+                draw_reply(ui, i, reply, show_thinking);
+                if !reply.live && !reply.source.trim().is_empty() {
+                    let label = if speaking == Some(i) { "⏹ stop" } else { "🔊 read aloud" };
+                    if ui.add(egui::Button::new(RichText::new(label).small().weak()).frame(false)).clicked() {
+                        speech = Some(i);
+                    }
+                }
+            }
             Entry::Tool(tool) => draw_tool(ui, i, tool),
             Entry::Notice(text) => {
                 ui.label(RichText::new(text.as_str()).weak());
@@ -1178,6 +1249,9 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
     state.prompt_rects = prompt_rects;
     if picked.is_some() {
         state.rewind_request = picked;
+    }
+    if speech.is_some() {
+        state.speech_request = speech;
     }
 }
 

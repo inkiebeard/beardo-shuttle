@@ -28,10 +28,13 @@ unicode-width = "0.1"
 similar = "3"
 # Only in builds with `--features gui`.
 eframe = { version = "0.36", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+# Plays Piper's speech in the window. Playback only: Piper hands over raw
+# samples, so no decoders are needed.
+rodio = { version = "0.23", optional = true, default-features = false, features = ["playback"] }
 
 [features]
-# A windowed front end: `shuttle --gui`.
-gui = ["dep:eframe"]
+# A windowed front end: `shuttle --gui`, with read-aloud through Piper.
+gui = ["dep:eframe", "dep:rodio"]
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
