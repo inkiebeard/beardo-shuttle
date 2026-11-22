@@ -88,6 +88,11 @@ pub fn build_registry(config: &Config) -> Result<Registry> {
     for spec in config.tools.clone() {
         registry.register(Box::new(tools::external::ExternalTool::new(spec)));
     }
+    // Started once at launch (see `tools::mcp::start`), since this runs again
+    // on every /set and must not spawn the servers again.
+    for tool in tools::mcp::tools() {
+        registry.register(tool);
+    }
     Ok(registry)
 }
 
@@ -148,7 +153,7 @@ impl Shell {
             flatten("", &tree, &mut flat);
         }
         flat.into_iter()
-            .filter(|(key, _)| key != "model" && key != "tools")
+            .filter(|(key, _)| key != "model" && key != "tools" && key != "mcp_servers")
             .map(|(key, value)| Setting { overridden: self.session.settings.contains_key(&key), key, value })
             .collect()
     }

@@ -103,6 +103,11 @@ async fn main() -> Result<()> {
         Some(cli.prompt.join(" "))
     };
 
+    if !cli.no_tools {
+        for note in tools::mcp::start(&agent.config.mcp_servers).await {
+            eprintln!("{}", ui::dim(&note));
+        }
+    }
     let mut shell = Shell::new(agent, session, base, cli_settings, cli.no_tools);
     for problem in shell.apply_settings()? {
         eprintln!("{}", ui::dim(&format!("ignoring session setting {problem}")));
@@ -170,6 +175,9 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
                 Some(raw) => serde_json::from_str(&raw)?,
                 None => serde_json::json!({}),
             };
+            for note in tools::mcp::start(&config.mcp_servers).await {
+                eprintln!("{}", ui::dim(&note));
+            }
             let registry = shell::build_registry(config)?;
             let tool = registry.get(&name).ok_or_else(|| anyhow::anyhow!("unknown tool `{name}`"))?;
             println!("{}", tool.call(args).await?);

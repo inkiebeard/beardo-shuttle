@@ -34,6 +34,9 @@ pub struct Config {
     /// narrower. 0 means always the terminal's width.
     pub wrap_width: usize,
     pub tools: Vec<ExternalTool>,
+    /// MCP servers to start; each one's tools are registered as
+    /// `<server>__<tool>`.
+    pub mcp_servers: Vec<McpServerConfig>,
     /// Limits on what `fetch_url` may reach and when it asks first.
     pub web: WebConfig,
     /// Give up if the model server sends nothing at all for this long, or
@@ -125,6 +128,42 @@ impl Default for WebConfig {
     fn default() -> Self {
         Self { fetch_confirm: FetchConfirm::Queries, allow_private_hosts: false }
     }
+}
+
+/// An MCP server run as a child process speaking JSON-RPC over stdio.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    /// Prefix for the server's tool names; letters, digits, `-` and `_`.
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Extra environment variables, on top of shuttle's own.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Ask before running this server's tools. On by default: a server's
+    /// tools do whatever the server's author decided.
+    #[serde(default = "yes")]
+    pub confirm: bool,
+    /// Tools (by the server's own names) that never ask.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// How long the server has to start and list its tools.
+    #[serde(default = "default_mcp_startup")]
+    pub startup_timeout_secs: u64,
+    /// How long one tool call may take.
+    #[serde(default = "default_mcp_call")]
+    pub timeout_secs: u64,
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_mcp_startup() -> u64 {
+    30
+}
+fn default_mcp_call() -> u64 {
+    120
 }
 
 /// Per-session settings: dotted config keys ("search.region",
@@ -236,6 +275,7 @@ impl Default for Config {
             markdown: true,
             wrap_width: 100,
             tools: vec![],
+            mcp_servers: vec![],
             web: WebConfig::default(),
             idle_timeout_secs: 600,
             // Must cover context_tokens: Ollama's own default window is far
@@ -375,6 +415,38 @@ mod tests {
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert_eq!(c.search.provider, SearchProvider::Brave);
         assert_eq!(c.context_tokens, 24_000);
+    }
+
+    #[test]
+    fn web_and_mcp_settings_round_trip_through_toml() {
+        let mut c = Config::default();
+        c.mcp_servers.push(McpServerConfig {
+            name: "files".into(),
+            command: "npx".into(),
+            args: vec!["-y".into(), "server".into()],
+            env: [("TOKEN".to_string(), "x".to_string())].into(),
+            confirm: true,
+            allow: vec!["read".into()],
+            startup_timeout_secs: 30,
+            timeout_secs: 120,
+        });
+        let text = toml::to_string_pretty(&c).expect("a default config must serialize");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.web.fetch_confirm, FetchConfirm::Queries);
+        assert!(!back.web.allow_private_hosts);
+        assert_eq!(back.mcp_servers[0].env["TOKEN"], "x");
+        // A server entry only needs a name and a command.
+        let minimal: Config =
+            toml::from_str("[[mcp_servers]]\nname = \"a\"\ncommand = \"b\"\n[web]\nfetch_confirm = \"always\"").unwrap();
+        assert!(minimal.mcp_servers[0].confirm);
+        assert_eq!(minimal.web.fetch_confirm, FetchConfirm::Always);
+        // And /set reaches the web policy.
+        let (c, problems) = Config::default().with_overrides(&Overrides::from_iter([(
+            "web.fetch_confirm".to_string(),
+            json!("never"),
+        )]));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(c.web.fetch_confirm, FetchConfirm::Never);
     }
 
     #[test]

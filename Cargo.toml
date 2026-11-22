@@ -2,7 +2,7 @@
 name = "beardo-shuttle"
 version = "0.1.0"
 edition = "2021"
-description = "Lightweight terminal <-> Ollama shuttle with tools and session memory"
+description = "Lightweight terminal <-> local model shuttle (Ollama or llama.cpp) with tools, MCP and session memory"
 
 [[bin]]
 name = "shuttle"

@@ -243,7 +243,7 @@ fn detach_from_ctrl_c(cmd: &mut tokio::process::Command) {
 /// Make sure the server dies with shuttle, however shuttle ends: shuttle
 /// leaves with `process::exit`, which runs no destructors, so `kill_on_drop`
 /// alone is not enough.
-fn reap_with_shuttle(child: &tokio::process::Child) {
+pub fn reap_with_shuttle(child: &tokio::process::Child) {
     #[cfg(windows)]
     windows_job::assign(child);
     #[cfg(unix)]

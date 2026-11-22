@@ -296,6 +296,37 @@ Note that the `capabilities` array from Ollama's `/api/tags` listing is
 incomplete; the shuttle reads `/api/show` per model instead, which is why
 `/model --list` may disagree with other tools.
 
+## MCP servers
+
+Any [MCP](https://modelcontextprotocol.io) server that speaks stdio can supply
+tools. Declare it in config; shuttle starts it at launch, lists its tools, and
+registers each as `<server>__<tool>`:
+
+```toml
+[[mcp_servers]]
+name = "files"                       # prefix for its tools; letters, digits, - and _
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+env = { LOG_LEVEL = "warn" }         # added to shuttle's own environment
+confirm = true                       # ask before its tools run (default)
+allow = ["read_text_file"]           # tools, by the server's names, that never ask
+startup_timeout_secs = 30
+timeout_secs = 120                   # per tool call
+```
+
+At startup each server prints a line such as `[mcp files: 14 tools]`; one that
+fails is reported with what it wrote to stderr and skipped. `/tools` lists
+what's registered. `--no-tools` starts none. The servers stop when shuttle
+does. Servers are started once per launch, so changing `mcp_servers` takes a
+restart.
+
+Tools ask for confirmation by default, since a server's tools do whatever its
+author decided and their descriptions are text the model will read. Turn
+`confirm` off only for servers you trust. Text results are passed through
+(clipped like any tool's); images and audio are noted but not shown. Resources,
+prompts, sampling and HTTP transports are not supported. On Windows, commands
+like `npx` are found through `cmd`.
+
 ## Extending
 
 **Without recompiling:** declare an executable as a tool in config. It receives
