@@ -34,6 +34,8 @@ pub struct Config {
     /// narrower. 0 means always the terminal's width.
     pub wrap_width: usize,
     pub tools: Vec<ExternalTool>,
+    /// Limits on what `fetch_url` may reach and when it asks first.
+    pub web: WebConfig,
     /// Give up if the model server sends nothing at all for this long, or
     /// llama-server takes longer than this to load a model. Deliberately
     /// generous: a cold load of a large model is silent for minutes, while a
@@ -93,6 +95,35 @@ impl Default for SearchConfig {
             brave_api_key: None,
             searxng_url: None,
         }
+    }
+}
+
+/// When `fetch_url` asks before running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FetchConfirm {
+    /// Every fetch.
+    Always,
+    /// Only a URL that can carry data out: a query string or credentials.
+    Queries,
+    /// Never (private addresses stay blocked unless allowed below).
+    Never,
+}
+config_name!(FetchConfirm);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    pub fetch_confirm: FetchConfirm,
+    /// Let `fetch_url` reach loopback, private-network and link-local
+    /// addresses (your other local services, cloud metadata endpoints).
+    /// Such a fetch always asks first, whatever `fetch_confirm` says.
+    pub allow_private_hosts: bool,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self { fetch_confirm: FetchConfirm::Queries, allow_private_hosts: false }
     }
 }
 
@@ -205,6 +236,7 @@ impl Default for Config {
             markdown: true,
             wrap_width: 100,
             tools: vec![],
+            web: WebConfig::default(),
             idle_timeout_secs: 600,
             // Must cover context_tokens: Ollama's own default window is far
             // smaller and it silently truncates anything past it.

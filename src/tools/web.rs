@@ -1,12 +1,13 @@
 use super::{truncate, Tool, MAX_OUTPUT};
-use crate::config::{SafeSearch, SearchConfig, SearchProvider};
+use crate::config::{FetchConfirm, SafeSearch, SearchConfig, SearchProvider, WebConfig};
 use futures_util::StreamExt;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::LazyLock;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 fn http_client() -> reqwest::Client {
@@ -34,11 +35,108 @@ async fn read_capped(resp: reqwest::Response, max: usize) -> Result<String> {
     Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
-pub struct FetchUrl { http: reqwest::Client }
+/// Addresses a fetch has no business reaching unless asked to: this machine,
+/// the local network, link-local (where cloud metadata services live) and
+/// anything else that isn't the public internet.
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (o[0] == 100 && o[1] & 0xc0 == 64) // carrier-grade NAT, 100.64.0.0/10
+                || o[0] == 0
+        }
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_private_ip(IpAddr::V4(v4)),
+            None => {
+                let first = v6.segments()[0];
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || first & 0xfe00 == 0xfc00 // unique local, fc00::/7
+                    || first & 0xffc0 == 0xfe80 // link-local, fe80::/10
+            }
+        },
+    }
+}
+
+/// Whether the URL names a private destination outright: an IP address or
+/// `localhost`. Names that merely resolve to one are caught by `PublicOnly`.
+fn names_private_host(url: &reqwest::Url) -> bool {
+    // The parser has already rewritten forms like `2130706433` or `0x7f.1`
+    // as dotted addresses, so a plain parse sees what the socket would.
+    let Some(host) = url.host_str() else { return true };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_private_ip(ip);
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+/// Resolves names for the client but drops private addresses, so a public
+/// name pointing at 127.0.0.1 (or flipping to it between a check and the
+/// connection) cannot get through. It sits in the connection path, so
+/// redirects are covered as well.
+struct PublicOnly;
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            let public: Vec<SocketAddr> = found.filter(|a| !is_private_ip(a.ip())).collect();
+            if public.is_empty() {
+                let why = format!("{} only resolves to private addresses; blocked (web.allow_private_hosts)", name.as_str());
+                return Err(why.into());
+            }
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+pub struct FetchUrl { http: reqwest::Client, policy: WebConfig }
 
 impl FetchUrl {
-    pub fn new() -> Self {
-        Self { http: http_client() }
+    pub fn new(policy: WebConfig) -> Self {
+        let allow_private = policy.allow_private_hosts;
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .user_agent("beardo-shuttle/0.1 (+terminal assistant)")
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= 5 {
+                    attempt.error("too many redirects")
+                } else if !allow_private && names_private_host(attempt.url()) {
+                    attempt.error("redirected to a private address; blocked (web.allow_private_hosts)")
+                } else {
+                    attempt.follow()
+                }
+            }));
+        if !allow_private {
+            builder = builder.dns_resolver(Arc::new(PublicOnly));
+        }
+        Self { http: builder.build().expect("reqwest client"), policy }
+    }
+
+    /// Why this fetch should be put to the user, if it should. A URL can
+    /// carry data out as well as bring it in: with the model reading files
+    /// and pages it did not write, `?q=<secret>` is how a hostile page would
+    /// get something out. A path can too, which only `always` covers.
+    fn ask_reason(&self, url: &str) -> Option<String> {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        if names_private_host(&parsed) {
+            return Some("private or local address".into());
+        }
+        let carries_data = parsed.query().is_some() || !parsed.username().is_empty() || parsed.password().is_some();
+        match self.policy.fetch_confirm {
+            FetchConfirm::Always => Some("fetch_confirm is `always`".into()),
+            FetchConfirm::Queries if carries_data => Some("the URL carries a query string or credentials, which can send data out".into()),
+            _ => None,
+        }
     }
 }
 
@@ -65,10 +163,25 @@ impl Tool for FetchUrl {
             "required": ["url"]
         })
     }
+    fn needs_confirmation(&self, args: &Value) -> bool {
+        args["url"].as_str().is_some_and(|u| self.ask_reason(u).is_some())
+    }
+    fn preview(&self, args: &Value) -> Option<String> {
+        let url = args["url"].as_str()?;
+        let parsed = reqwest::Url::parse(url).ok()?;
+        let reason = self.ask_reason(url)?;
+        Some(format!("⚠ {reason}\n  host: {}", parsed.host_str().unwrap_or("?")))
+    }
     async fn call(&self, args: Value) -> Result<String> {
         let a: Args = serde_json::from_value(args).context("invalid tool arguments")?;
         if !(a.url.starts_with("http://") || a.url.starts_with("https://")) {
             bail!("only http(s) URLs are supported");
+        }
+        let parsed = reqwest::Url::parse(&a.url).context("invalid URL")?;
+        // The resolver and redirect check cover names and hops; this covers
+        // an address typed straight into the URL, which never hits DNS.
+        if !self.policy.allow_private_hosts && names_private_host(&parsed) {
+            bail!("{} is a private or local address; fetch_url is blocked from it (set web.allow_private_hosts to allow)", parsed.host_str().unwrap_or("?"));
         }
         let resp = self.http.get(&a.url).send().await.context("request failed")?;
         let status = resp.status();
@@ -371,6 +484,57 @@ mod tests {
                 Hit { title: "No snippet".into(), url: "https://example.com/a".into(), snippet: String::new() },
             ]
         );
+    }
+
+    fn fetcher(confirm: FetchConfirm, allow_private: bool) -> FetchUrl {
+        FetchUrl::new(WebConfig { fetch_confirm: confirm, allow_private_hosts: allow_private })
+    }
+
+    fn asks(f: &FetchUrl, url: &str) -> bool {
+        f.needs_confirmation(&json!({ "url": url }))
+    }
+
+    #[test]
+    fn private_addresses_are_recognised() {
+        for ip in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "0.0.0.0",
+                   "100.64.0.1", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "::"] {
+            assert!(is_private_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "100.128.0.1", "2606:4700::1111"] {
+            assert!(!is_private_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn private_hosts_are_found_however_they_are_written() {
+        for u in ["http://127.0.0.1/", "http://localhost:8080/x", "http://foo.localhost/", "http://[::1]/",
+                  "http://2130706433/", "http://0x7f.1/", "http://169.254.169.254/latest/meta-data/", "http://LOCALHOST./"] {
+            assert!(names_private_host(&reqwest::Url::parse(u).unwrap()), "{u}");
+        }
+        assert!(!names_private_host(&reqwest::Url::parse("https://example.com/").unwrap()));
+    }
+
+    #[test]
+    fn fetch_asks_by_policy() {
+        let queries = fetcher(FetchConfirm::Queries, false);
+        assert!(!asks(&queries, "https://example.com/docs/page"));
+        assert!(asks(&queries, "https://example.com/?q=secret"));
+        assert!(asks(&queries, "https://user:pw@example.com/"));
+        assert!(asks(&queries, "http://localhost:3000/"));
+        assert!(asks(&fetcher(FetchConfirm::Always, false), "https://example.com/"));
+        let never = fetcher(FetchConfirm::Never, true);
+        assert!(!asks(&never, "https://example.com/?q=secret"));
+        // Allowed, but still never silent.
+        assert!(asks(&never, "http://127.0.0.1/"));
+    }
+
+    #[tokio::test]
+    async fn fetch_refuses_private_addresses_unless_allowed() {
+        let f = fetcher(FetchConfirm::Never, false);
+        let err = f.call(json!({ "url": "http://127.0.0.1:9/" })).await.unwrap_err().to_string();
+        assert!(err.contains("private or local"), "{err}");
+        let err = f.call(json!({ "url": "http://localhost:9/" })).await.unwrap_err().to_string();
+        assert!(err.contains("private or local"), "{err}");
     }
 
     #[test]

@@ -20,6 +20,12 @@ pub trait Tool: Send + Sync {
     fn needs_confirmation(&self, _args: &Value) -> bool {
         false
     }
+    /// What this call is about to do, shown with the call and so before any
+    /// approval: a diff for an edit, a warning for something unusual. Must
+    /// not change anything.
+    fn preview(&self, _args: &Value) -> Option<String> {
+        None
+    }
     async fn call(&self, args: Value) -> Result<String>;
 
     /// Ollama tool definition.
@@ -40,14 +46,18 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn builtin(cwd: std::path::PathBuf, search: crate::config::SearchConfig) -> Self {
+    pub fn builtin(
+        cwd: std::path::PathBuf,
+        search: crate::config::SearchConfig,
+        web: crate::config::WebConfig,
+    ) -> Self {
         let tools: Vec<Box<dyn Tool>> = vec![
             Box::new(fs::ReadFile { root: cwd.clone() }),
             Box::new(fs::ListDir { root: cwd.clone() }),
             Box::new(fs::SearchFiles { root: cwd.clone() }),
             Box::new(fs::WriteFile { root: cwd.clone() }),
             Box::new(shell::RunCommand { cwd }),
-            Box::new(web::FetchUrl::new()),
+            Box::new(web::FetchUrl::new(web)),
             Box::new(web::WebSearch::new(search)),
         ];
         Self { tools }

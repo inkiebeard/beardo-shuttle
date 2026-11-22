@@ -84,7 +84,7 @@ pub struct Shell {
 }
 
 pub fn build_registry(config: &Config) -> Result<Registry> {
-    let mut registry = Registry::builtin(std::env::current_dir()?, config.search.clone());
+    let mut registry = Registry::builtin(std::env::current_dir()?, config.search.clone(), config.web.clone());
     for spec in config.tools.clone() {
         registry.register(Box::new(tools::external::ExternalTool::new(spec)));
     }

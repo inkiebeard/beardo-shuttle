@@ -16,7 +16,9 @@ pub enum Event {
     /// reported next.
     ResponseEnd,
     /// The model called a tool. `confirm` means approval will be asked for.
-    ToolCall { name: String, args: Value, confirm: bool },
+    /// `preview` is what the call is about to do, when the tool can say: a
+    /// diff for an edit, a warning for a read outside the working directory.
+    ToolCall { name: String, args: Value, confirm: bool, preview: Option<String> },
     /// Approval for the tool call just reported; answer on `reply`. Dropping
     /// it counts as a no.
     Confirm { tool: String, reply: oneshot::Sender<bool> },

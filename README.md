@@ -132,13 +132,13 @@ answer; when that happens the shuttle retries once with thinking disabled.
 
 | tool           | does                                                     | confirm? |
 |----------------|----------------------------------------------------------|----------|
-| `read_file`    | read a file or a line range, line-numbered               |          |
-| `list_dir`     | list a directory tree (skips hidden/target/node_modules) |          |
-| `search_files` | regex search across files, `path:line: text`             |          |
+| `read_file`    | read a file or a line range, line-numbered               | outside the working dir |
+| `list_dir`     | list a directory tree (skips hidden/target/node_modules) | outside the working dir |
+| `search_files` | regex search across files, `path:line: text`             | outside the working dir |
 | `write_file`   | write or append a file                                   | yes      |
 | `run_command`  | `sh -c` (`cmd /C` on Windows) in the working dir, with timeout | yes |
 | `web_search`   | search the web; top results as title, URL, snippet       |          |
-| `fetch_url`    | fetch a page, HTML converted to readable text            |          |
+| `fetch_url`    | fetch a page, HTML converted to readable text            | query strings, private hosts |
 
 Tools with side effects prompt `run this? [y/N]` unless `-y` is passed or
 `auto_approve = true` is set in config. When asking, the shuttle prints every
@@ -146,6 +146,28 @@ argument in full on its own line, so a long command or file path can't hide
 past the edge of a summary. Tool output is capped at ~24k chars (and single
 lines at 2k) so one call can't swamp the context. `run_command` timeouts are
 capped at 600s and keep whatever output arrived before the kill.
+
+### Safety
+
+A model that reads files and web pages it didn't write can be talked into
+things by their contents, so reads that could carry data out are put to you:
+
+- **Outside the working directory.** `read_file`, `list_dir` and `search_files`
+  ask before touching a path that really lies outside it, after resolving `..`
+  and symlinks, and say where it points. Writes always ask.
+- **`fetch_url` can't reach private addresses.** Loopback, private ranges,
+  link-local (cloud metadata at 169.254.169.254), carrier-grade NAT and IPv6
+  equivalents are refused, including through redirects and through public
+  names that resolve to one. Set `web.allow_private_hosts = true` to allow
+  them; such a fetch still asks every time.
+- **`fetch_url` asks before a URL that can send data out**: one with a query
+  string or credentials. `web.fetch_confirm` is `"queries"` (default),
+  `"always"` or `"never"`. Data can also be hidden in a URL's path, which only
+  `"always"` covers.
+
+`-y` / `auto_approve` skips these prompts along with the others; the blocks on
+private addresses stay. Sensitive files *inside* the working directory (a
+`.env`, say) are still readable without asking.
 
 `web_search` uses DuckDuckGo's no-JavaScript results page by default, which
 needs no key but is not an official API: it can change or rate-limit, and the
@@ -197,6 +219,11 @@ wrap_width = 100       # prose wrap column; 0 = full terminal width
 # think = false        # uncomment to disable the thinking phase
 
 idle_timeout_secs = 600
+
+[web]                    # limits on fetch_url, see Safety
+fetch_confirm = "queries"  # always | queries | never
+allow_private_hosts = false
+
 [options]              # passed verbatim to Ollama
 num_ctx = 32768
 # temperature = 0.7
@@ -270,5 +297,6 @@ parameters = { type = "object", properties = { key = { type = "string" } }, requ
 ```
 
 **In Rust:** implement `tools::Tool` (name, description, JSON-schema
-parameters, `async fn call`) and register it in `Registry::builtin` in
-`src/tools/mod.rs`. `fetch_url` in `src/tools/web.rs` is a compact example.
+parameters, `async fn call`; optionally `needs_confirmation(args)` and
+`preview(args)` for the text shown with the call) and register it in
+`Registry::builtin` in `src/tools/mod.rs`. `fetch_url` in `src/tools/web.rs` is a compact example.

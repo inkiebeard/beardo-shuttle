@@ -232,6 +232,8 @@ struct ToolEntry {
     name: String,
     args: serde_json::Value,
     confirm: bool,
+    /// What the call will do (a diff, a warning), when the tool said.
+    preview: Option<String>,
     /// Waiting for the user to approve or deny.
     approval: Option<oneshot::Sender<bool>>,
     decision: Option<bool>,
@@ -334,6 +336,7 @@ fn transcript_from(session: &Session) -> Vec<Entry> {
                         name: call.function.name.clone(),
                         args: call.function.arguments.clone(),
                         confirm: false,
+                        preview: None,
                         approval: None,
                         decision: None,
                         failed: None,
@@ -540,9 +543,9 @@ impl State {
                 r.doc.push(&t);
             }
             Event::ResponseEnd => self.end_reply(),
-            Event::ToolCall { name, args, confirm } => {
+            Event::ToolCall { name, args, confirm, preview } => {
                 self.status = "running tool".into();
-                self.entries.push(Entry::Tool(ToolEntry { name, args, confirm, approval: None, decision: None, failed: None }));
+                self.entries.push(Entry::Tool(ToolEntry { name, args, confirm, preview, approval: None, decision: None, failed: None }));
             }
             Event::Confirm { reply, .. } => match self.entries.last_mut() {
                 Some(Entry::Tool(t)) => {
@@ -1213,6 +1216,22 @@ fn draw_tool(ui: &mut egui::Ui, i: usize, tool: &mut ToolEntry) {
             .show(ui, |ui| {
                 let full = crate::ui::describe_args(&tool.args);
                 ui.add(Label::new(RichText::new(full.trim_start_matches('\n')).monospace()).wrap_mode(TextWrapMode::Wrap));
+            });
+    }
+    if let Some(preview) = &tool.preview {
+        egui::CollapsingHeader::new(RichText::new("changes").small().weak())
+            .id_salt(("preview", i))
+            .default_open(true)
+            .show(ui, |ui| {
+                for line in preview.lines() {
+                    let color = match line.chars().next() {
+                        Some('+') => Color32::from_rgb(90, 190, 110),
+                        Some('-') | Some('✗') => ui.visuals().error_fg_color,
+                        Some('⚠') => TOOL_COLOR,
+                        _ => ui.visuals().weak_text_color(),
+                    };
+                    ui.add(Label::new(RichText::new(line).monospace().color(color)).wrap_mode(TextWrapMode::Wrap));
+                }
             });
     }
     if tool.approval.is_some() {

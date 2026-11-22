@@ -104,7 +104,8 @@ impl Agent {
             return format!("error: unknown tool `{name}`");
         };
         let confirm = tool.needs_confirmation(&args) && !self.config.auto_approve;
-        let _ = self.events.send(Event::ToolCall { name: name.to_string(), args: args.clone(), confirm });
+        let preview = tool.preview(&args);
+        let _ = self.events.send(Event::ToolCall { name: name.to_string(), args: args.clone(), confirm, preview });
 
         if confirm && !self.confirm(name).await {
             return "user declined to run this tool".into();

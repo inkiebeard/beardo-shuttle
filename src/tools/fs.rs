@@ -20,6 +20,65 @@ fn parse<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T> {
     serde_json::from_value(args).context("invalid tool arguments")
 }
 
+/// Fold `.` and `..` out of a path without touching the disk.
+fn normalize(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The real location of a path, following symlinks, even if the file itself
+/// does not exist yet: the deepest part that does is resolved and the rest
+/// appended.
+fn real_path(p: &Path) -> PathBuf {
+    let p = normalize(p);
+    let mut tail = vec![];
+    let mut cur = p.as_path();
+    loop {
+        if let Ok(real) = cur.canonicalize() {
+            return tail.iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_owned());
+                cur = parent;
+            }
+            _ => return p,
+        }
+    }
+}
+
+/// Where `p` really points when it is outside the working directory, which
+/// includes a symlink in it that leads out; None when it is inside.
+fn outside_root(root: &Path, p: &str) -> Option<PathBuf> {
+    let target = real_path(&resolve(root, p));
+    (!target.starts_with(real_path(root))).then_some(target)
+}
+
+/// The path argument of a file tool call; list and search default to ".".
+fn path_arg(args: &Value) -> &str {
+    args.get("path").and_then(Value::as_str).unwrap_or(".")
+}
+
+/// Reads are free inside the working directory but ask outside it: prompt
+/// injection in a file or web page could otherwise send the model after
+/// `~/.ssh` or `.env` files elsewhere and carry them out through another tool.
+fn outside_warning(root: &Path, args: &Value) -> Option<String> {
+    outside_root(root, path_arg(args))
+        .map(|p| format!("⚠ outside the working directory: {}", p.display()))
+}
+
 /// Longest single line any tool returns before clipping it.
 const MAX_LINE: usize = 2000;
 
@@ -51,6 +110,8 @@ impl Tool for ReadFile {
             "required": ["path"]
         })
     }
+    fn needs_confirmation(&self, args: &Value) -> bool { outside_root(&self.root, path_arg(args)).is_some() }
+    fn preview(&self, args: &Value) -> Option<String> { outside_warning(&self.root, args) }
     async fn call(&self, args: Value) -> Result<String> {
         let a: ReadArgs = parse(args)?;
         let path = resolve(&self.root, &a.path);
@@ -128,6 +189,8 @@ impl Tool for ListDir {
             }
         })
     }
+    fn needs_confirmation(&self, args: &Value) -> bool { outside_root(&self.root, path_arg(args)).is_some() }
+    fn preview(&self, args: &Value) -> Option<String> { outside_warning(&self.root, args) }
     async fn call(&self, args: Value) -> Result<String> {
         let a: ListArgs = parse(args)?;
         let root = resolve(&self.root, &a.path);
@@ -202,6 +265,8 @@ impl Tool for SearchFiles {
             "required": ["pattern"]
         })
     }
+    fn needs_confirmation(&self, args: &Value) -> bool { outside_root(&self.root, path_arg(args)).is_some() }
+    fn preview(&self, args: &Value) -> Option<String> { outside_warning(&self.root, args) }
     async fn call(&self, args: Value) -> Result<String> {
         let a: SearchArgs = parse(args)?;
         let re = regex::Regex::new(&a.pattern).context("invalid regex")?;
@@ -293,5 +358,23 @@ impl Tool for WriteFile {
             tokio::fs::write(&path, &a.content).await?;
         }
         Ok(format!("wrote {} bytes to {}", a.content.len(), path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_paths_outside_the_working_directory() {
+        let root = std::env::current_dir().unwrap();
+        assert!(outside_root(&root, "src/main.rs").is_none());
+        assert!(outside_root(&root, "new/dir/file.txt").is_none());
+        assert!(outside_root(&root, "./src/../Cargo.toml").is_none());
+        assert!(outside_root(&root, "../elsewhere").is_some());
+        assert!(outside_root(&root, "src/../../elsewhere").is_some());
+        let home = dirs::home_dir().unwrap();
+        let outside = if home.starts_with(&root) { root.parent().unwrap().to_path_buf() } else { home };
+        assert!(outside_root(&root, &outside.display().to_string()).is_some());
     }
 }

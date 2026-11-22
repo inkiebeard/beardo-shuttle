@@ -312,12 +312,17 @@ impl TerminalView {
                 }
             }
             Event::ResponseEnd => self.end_response(),
-            Event::ToolCall { name, args, confirm } => {
+            Event::ToolCall { name, args, confirm, preview } => {
                 self.end_response();
                 // When asking for approval, show every argument in full on
                 // its own line: a one-line summary can hide what matters.
                 let shown = if confirm { describe_args(&args) } else { compact_args(&args) };
                 eprintln!("\n{}", paint(TOOL, &format!("⚙ {name} {shown}")));
+                if let Some(preview) = preview {
+                    for line in preview.lines() {
+                        eprintln!("  {}", paint(preview_color(line), line));
+                    }
+                }
             }
             Event::Confirm { reply, .. } => {
                 let _ = reply.send(false);
@@ -377,6 +382,17 @@ fn markdown_renderer(wrap_width: usize) -> Option<Markdown> {
     let cols = terminal_width().unwrap_or(100).saturating_sub(1);
     let wrap = if wrap_width == 0 { cols } else { wrap_width.min(cols) };
     Some(Markdown::new(wrap, cols))
+}
+
+/// Green for added lines, red for removed ones and for failures, yellow for
+/// warnings, gray for hunk headers and context.
+fn preview_color(line: &str) -> &'static str {
+    match line.chars().next() {
+        Some('+') => "\x1b[32m",
+        Some('-') | Some('✗') => ERR,
+        Some('⚠') => TOOL,
+        _ => GRAY,
+    }
 }
 
 pub fn compact_args(args: &serde_json::Value) -> String {
