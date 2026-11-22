@@ -388,6 +388,8 @@ struct State {
     caret_to_end: bool,
     /// The transcript's area last frame, for telling where a right-click was.
     transcript_rect: Option<egui::Rect>,
+    /// How tall the user has dragged the input panel, if they have.
+    input_height: Option<f32>,
 }
 
 struct App {
@@ -618,7 +620,17 @@ impl eframe::App for App {
         let title = format!("shuttle · {}", self.state.snapshot.session);
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title));
         egui::Panel::top("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::bottom("input").show(ui, |ui| self.input_bar(ui));
+        // The input starts three lines tall and can be dragged between two
+        // and sixteen; the text box fills it and scrolls when text is longer.
+        // The panel's own edge is not used for this (the transcript's scroll
+        // area sits right against it): a strip inside the panel does it.
+        let line = ui.text_style_height(&TextStyle::Monospace);
+        let range = (INPUT_PADDING + 2.0 * line)..=(INPUT_PADDING + 16.0 * line);
+        let height = self.state.input_height.unwrap_or(INPUT_PADDING + 3.0 * line).clamp(*range.start(), *range.end());
+        egui::Panel::bottom("input")
+            .resizable(false)
+            .exact_size(height)
+            .show(ui, |ui| self.input_bar(ui, height, range));
         if self.state.show_sessions {
             egui::Panel::left("sessions").default_size(200.0).size_range(140.0..=360.0).show(ui, |ui| self.sessions_panel(ui));
         }
@@ -921,22 +933,54 @@ impl App {
         }
     }
 
-    fn input_bar(&mut self, ui: &mut egui::Ui) {
+    /// `panel_height` is the panel's height this frame and `range` how far
+    /// the user may drag it.
+    fn input_bar(&mut self, ui: &mut egui::Ui, panel_height: f32, range: std::ops::RangeInclusive<f32>) {
         let id = egui::Id::new("prompt");
         // Enter sends; Shift+Enter still inserts a newline.
         let focused = ui.ctx().memory(|m| m.has_focus(id));
         let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        // The resize strip across the top: drag it up to make the box taller,
+        // double-click to put it back.
+        let (strip, drag) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), egui::Sense::click_and_drag());
+        let active = drag.hovered() || drag.dragged();
+        if active {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        let shade = if active { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+        for dy in [-1.5, 1.5] {
+            let (mid, y) = (strip.center().x, strip.center().y + dy);
+            ui.painter().line_segment([egui::pos2(mid - 16.0, y), egui::pos2(mid + 16.0, y)], Stroke::new(1.5, shade));
+        }
+        if drag.double_clicked() {
+            self.state.input_height = None;
+        } else if drag.dragged() {
+            // Dragging up (negative y) grows the panel.
+            self.state.input_height = Some((panel_height - drag.drag_delta().y).clamp(*range.start(), *range.end()));
+        }
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        // The box is as tall as the panel was dragged to, less a little slack
+        // so the panel never grows to fit its own contents. The box itself is
+        // whole rows plus its 4px of margin.
+        let height = (ui.available_height() - 10.0).max(0.0);
+        let line = ui.text_style_height(&TextStyle::Monospace);
+        let rows = ((((height - 4.0) / line) + 0.25).floor() as usize).max(2);
+        ui.horizontal_top(|ui| {
             let busy = self.state.busy.is_some();
             let button = if busy { "Stop" } else { "Send" };
             let width = ui.available_width() - 70.0;
             let edit = egui::TextEdit::multiline(&mut self.state.input)
                 .id(id)
-                .desired_rows(2)
-                .desired_width(width)
+                .desired_rows(rows)
+                .desired_width(width - 12.0)
                 .hint_text(if busy { "working… (Esc to stop)" } else { "Message or /command · Enter to send · Shift+Enter for a newline" });
-            let response = ui.add(edit);
+            let response = egui::ScrollArea::vertical()
+                .id_salt("prompt_scroll")
+                .max_height(height)
+                .max_width(width)
+                .auto_shrink([false, true])
+                .show(ui, |ui| ui.add(edit))
+                .inner;
             if self.state.caret_to_end {
                 self.state.caret_to_end = false;
                 if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
@@ -966,6 +1010,10 @@ impl App {
 
 // ---------------------------------------------------------------------------
 // Drawing.
+
+/// What the input panel needs besides its text rows: the panel's own margins,
+/// the resize strip, the spacing around the box, and the box's margins.
+const INPUT_PADDING: f32 = 58.0;
 
 fn set_style(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
