@@ -787,14 +787,14 @@ impl App {
                         self.quote_into_input(&text);
                         close = true;
                     }
-                    if ui.add_enabled(idle, egui::Button::new("＋ New session from this")).clicked() {
+                    if ui.add_enabled(idle, egui::Button::new("+ New session from this")).clicked() {
                         let name = session_name_for(&text, &self.state.snapshot.sessions);
                         self.state.input.clear();
                         self.quote_into_input(&text);
                         self.quiet(format!("session {name}"));
                         close = true;
                     }
-                    if ui.button("⧉ Copy").clicked() {
+                    if ui.button("📋 Copy").clicked() {
                         ui.ctx().copy_text(text.clone());
                         close = true;
                     }
