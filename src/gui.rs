@@ -453,6 +453,9 @@ struct State {
     speech_request: Option<usize>,
     /// A turn just finished; read its reply if auto-read is on.
     auto_read_pending: bool,
+    /// The voices found beside Piper, or why Piper wasn't found. None until
+    /// the settings panel first needs them.
+    voice_list: Option<Result<Vec<crate::tts::Voice>, String>>,
 }
 
 struct App {
@@ -1019,10 +1022,14 @@ impl App {
             });
         });
         ui.separator();
+        self.voice_picker(ui, idle, &mut commands);
+        ui.separator();
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.add_enabled_ui(idle, |ui| {
                 egui::Grid::new("settings").num_columns(3).spacing([8.0, 6.0]).striped(true).show(ui, |ui| {
-                    for setting in self.state.snapshot.settings.iter().filter(|s| s.key != "system_prompt") {
+                    // These two have sections of their own above.
+                    let own_section = |key: &str| key == "system_prompt" || key == "tts.voice";
+                    for setting in self.state.snapshot.settings.iter().filter(|s| !own_section(&s.key)) {
                         let key = setting.key.as_str();
                         let label = RichText::new(key).monospace();
                         ui.label(if setting.overridden { label.strong().color(USER_COLOR) } else { label.weak() });
@@ -1074,6 +1081,82 @@ impl App {
         self.state.editing = focused;
         if let Some(cmd) = commands.into_iter().next() {
             self.quiet(cmd);
+        }
+    }
+
+    /// The read-aloud voice: a list of the voices found beside Piper, and a
+    /// preview. Picking one sets `tts.voice` for this session and plays it.
+    fn voice_picker(&mut self, ui: &mut egui::Ui, idle: bool, commands: &mut Vec<String>) {
+        let tts = self.state.snapshot.tts.clone();
+        // Looked up once, not every frame; ↻ looks again.
+        let found = self
+            .state
+            .voice_list
+            .get_or_insert_with(|| {
+                crate::tts::find_piper(&tts.piper).map(|p| crate::tts::voices(Some(&p))).map_err(|e| format!("{e:#}"))
+            })
+            .clone();
+        let overridden = self.state.snapshot.settings.iter().any(|s| s.key == "tts.voice" && s.overridden);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Read-aloud voice").strong());
+            if overridden {
+                ui.label(RichText::new("(this session)").small().color(USER_COLOR));
+            }
+            if ui.small_button("↻").on_hover_text("Look for Piper and its voices again").clicked() {
+                self.state.voice_list = None;
+            }
+        });
+        let voices = match found {
+            Ok(voices) => voices,
+            Err(e) => {
+                ui.add(Label::new(RichText::new(e).small().weak()).wrap_mode(TextWrapMode::Wrap));
+                return;
+            }
+        };
+        if voices.is_empty() {
+            ui.label(RichText::new("No voices found: put a voice's .onnx and .onnx.json in the voices folder beside Piper.").small().weak());
+            return;
+        }
+        let first_found = tts.voice.trim().is_empty();
+        let in_use = crate::tts::find_voice(&tts.voice, &voices).ok();
+        let shown = match (&in_use, first_found) {
+            (Some(v), true) => format!("first found ({})", v.name),
+            (Some(v), false) => v.name.clone(),
+            (None, _) => format!("{} (not found)", tts.voice),
+        };
+        let mut choice: Option<String> = None;
+        let mut preview = false;
+        ui.add_enabled_ui(idle, |ui| {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("voice").selected_text(shown).width(230.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(first_found, "first found").on_hover_text("Whichever voice is found first").clicked() {
+                        choice = Some(String::new());
+                    }
+                    for v in &voices {
+                        let selected = !first_found && in_use.as_ref().is_some_and(|u| u.name == v.name);
+                        let response = if v.single_char_phonemes {
+                            ui.selectable_label(selected, v.name.as_str())
+                        } else {
+                            ui.selectable_label(selected, RichText::new(format!("{} ⚠", v.name)).weak())
+                                .on_hover_text("Made for a newer Piper than the 2023 release, which can't read it")
+                        };
+                        if response.clicked() {
+                            choice = Some(v.name.clone());
+                        }
+                    }
+                });
+                preview = ui.button("▶ Preview").on_hover_text("Hear this voice").clicked();
+            });
+        });
+        let mut hear = tts.clone();
+        if let Some(name) = choice {
+            commands.push(if name.is_empty() { "set tts.voice \"\"".to_string() } else { format!("set tts.voice {name}") });
+            hear.voice = name;
+            preview = true;
+        }
+        if preview {
+            let name = crate::tts::find_voice(&hear.voice, &voices).map(|v| v.name).unwrap_or_default();
+            self.speaker.speak(&format!("Hello, I'm {}. This is how replies will sound.", spoken_name(&name)), &hear);
         }
     }
 
@@ -1286,6 +1369,17 @@ fn prompt_actions(ui: &mut egui::Ui, idle: bool, models: &[String], current: &st
         ui.close();
     }
     choice
+}
+
+/// The speaker's name in a voice's: `en_GB-cori-high` is "Cori",
+/// `en_GB-northern_english_male-medium` "Northern english male".
+fn spoken_name(voice: &str) -> String {
+    let name = voice.split('-').nth(1).unwrap_or(voice).replace('_', " ");
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => "this voice".into(),
+    }
 }
 
 /// A session name from the first few words of `text`, unused so far.
@@ -1543,6 +1637,14 @@ fn draw_tool(ui: &mut egui::Ui, i: usize, tool: &mut ToolEntry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voices_are_introduced_by_their_speaker() {
+        assert_eq!(spoken_name("en_GB-cori-high"), "Cori");
+        assert_eq!(spoken_name("en_GB-northern_english_male-medium"), "Northern english male");
+        assert_eq!(spoken_name("custom"), "Custom");
+        assert_eq!(spoken_name(""), "this voice");
+    }
 
     #[test]
     fn session_names_come_from_the_first_words_and_never_clash() {
