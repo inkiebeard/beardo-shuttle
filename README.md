@@ -135,7 +135,8 @@ answer; when that happens the shuttle retries once with thinking disabled.
 | `read_file`    | read a file or a line range, line-numbered               | outside the working dir |
 | `list_dir`     | list a directory tree (skips hidden/target/node_modules) | outside the working dir |
 | `search_files` | regex search across files, `path:line: text`             | outside the working dir |
-| `write_file`   | write or append a file                                   | yes      |
+| `write_file`   | write or append a file; shows a diff                     | yes      |
+| `edit_file`    | replace exact text in a file; shows a diff               | yes      |
 | `run_command`  | `sh -c` (`cmd /C` on Windows) in the working dir, with timeout | yes |
 | `web_search`   | search the web; top results as title, URL, snippet       |          |
 | `fetch_url`    | fetch a page, HTML converted to readable text            | query strings, private hosts |
@@ -146,6 +147,21 @@ argument in full on its own line, so a long command or file path can't hide
 past the edge of a summary. Tool output is capped at ~24k chars (and single
 lines at 2k) so one call can't swamp the context. `run_command` timeouts are
 capped at 600s and keep whatever output arrived before the kill.
+
+### Edits and diffs
+
+`edit_file` takes `path`, `old_string`, `new_string` and optionally
+`replace_all`. It fails, changing nothing, if `old_string` isn't in the file
+or appears more than once (unless `replace_all`), and the error tells the model
+what to fix. Small models are unreliable at reproducing whole files, so the
+system prompt steers them to `edit_file` for changes and `write_file` for new
+files. A CRLF file matches text written with plain newlines and stays CRLF,
+and the write goes through a temp file and rename.
+
+Before you approve a `write_file` or `edit_file` call, the terminal and the
+window show what it will do as a diff (green `+`, red `-`, three lines of
+context, clipped at 80 lines). If an edit can't apply, the preview says so
+before you're asked.
 
 ### Safety
 

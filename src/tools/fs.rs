@@ -344,6 +344,25 @@ impl Tool for WriteFile {
         })
     }
     fn needs_confirmation(&self, _: &Value) -> bool { true }
+    fn preview(&self, args: &Value) -> Option<String> {
+        let a: WriteArgs = serde_json::from_value(args.clone()).ok()?;
+        let path = resolve(&self.root, &a.path);
+        let old = match std::fs::read(&path) {
+            Ok(bytes) => String::from_utf8(bytes).ok()?,
+            Err(_) => String::new(),
+        };
+        let new = if a.append { format!("{old}{}", a.content) } else { a.content };
+        let mut out = String::new();
+        if let Some(p) = outside_root(&self.root, &a.path) {
+            out.push_str(&format!("⚠ outside the working directory: {}\n", p.display()));
+        }
+        if !path.exists() {
+            out.push_str("new file\n");
+        }
+        let diff = super::diff::unified(&old, &new);
+        out.push_str(if diff.is_empty() { "no change" } else { &diff });
+        Some(out)
+    }
     async fn call(&self, args: Value) -> Result<String> {
         let a: WriteArgs = parse(args)?;
         let path = resolve(&self.root, &a.path);
@@ -361,9 +380,128 @@ impl Tool for WriteFile {
     }
 }
 
+pub struct EditFile { pub root: PathBuf }
+
+#[derive(Deserialize)]
+struct EditArgs {
+    path: String,
+    old_string: String,
+    new_string: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
+/// The file's text after the edit, or why it can't be made. Fails rather
+/// than guessing: no match, or several when only one was asked for.
+fn apply_edit(content: &str, a: &EditArgs) -> Result<(String, usize)> {
+    if a.old_string.is_empty() {
+        bail!("old_string is empty; to create or replace a whole file use write_file");
+    }
+    if a.old_string == a.new_string {
+        bail!("old_string and new_string are the same; nothing to change");
+    }
+    // Models write \n; a CRLF file would never match it.
+    let crlf = content.contains("\r\n");
+    let fit = |s: &str| if crlf { s.replace("\r\n", "\n").replace('\n', "\r\n") } else { s.to_string() };
+    let (old, new) = (fit(&a.old_string), fit(&a.new_string));
+    let found = content.matches(&old).count();
+    match found {
+        0 => bail!(
+            "old_string was not found in the file. Read the file again and copy the text exactly, \
+             including indentation and blank lines"
+        ),
+        1 => {}
+        n if !a.replace_all => bail!(
+            "old_string appears {n} times; include more surrounding lines to make it unique, \
+             or set replace_all to change every one"
+        ),
+        _ => {}
+    }
+    Ok((content.replace(&old, &new), found))
+}
+
+#[async_trait]
+impl Tool for EditFile {
+    fn name(&self) -> &str { "edit_file" }
+    fn description(&self) -> &str {
+        "Edit a file by replacing old_string with new_string. old_string must match the file exactly \
+         (whitespace included) and be unique unless replace_all is set; it fails otherwise, so read the \
+         file first. Prefer this to write_file for changes to an existing file. Requires user confirmation."
+    }
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Absolute, ~-relative, or relative to the working directory" },
+                "old_string": { "type": "string", "description": "Exact text to replace, with enough surrounding lines to be unique" },
+                "new_string": { "type": "string", "description": "What to put there instead" },
+                "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of requiring exactly one" }
+            },
+            "required": ["path", "old_string", "new_string"]
+        })
+    }
+    fn needs_confirmation(&self, _: &Value) -> bool { true }
+    fn preview(&self, args: &Value) -> Option<String> {
+        let a: EditArgs = serde_json::from_value(args.clone()).ok()?;
+        let mut out = String::new();
+        if let Some(p) = outside_root(&self.root, &a.path) {
+            out.push_str(&format!("⚠ outside the working directory: {}\n", p.display()));
+        }
+        let path = resolve(&self.root, &a.path);
+        let old = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => return Some(format!("{out}✗ can't read {}: {e}", path.display())),
+        };
+        match apply_edit(&old, &a) {
+            Ok((new, _)) => out.push_str(&super::diff::unified(&old, &new)),
+            Err(e) => out.push_str(&format!("✗ this edit will fail: {e}")),
+        }
+        Some(out)
+    }
+    async fn call(&self, args: Value) -> Result<String> {
+        let a: EditArgs = parse(args)?;
+        let path = resolve(&self.root, &a.path);
+        let old = tokio::fs::read_to_string(&path)
+            .await
+            .with_context(|| format!("reading {}", path.display()))?;
+        let (new, found) = apply_edit(&old, &a)?;
+        // Same temp-file-and-rename the sessions use, so an interrupted write
+        // can't leave half a source file behind.
+        let tmp = path.with_extension("shuttle-tmp");
+        tokio::fs::write(&tmp, &new).await?;
+        if let Ok(meta) = tokio::fs::metadata(&path).await {
+            let _ = tokio::fs::set_permissions(&tmp, meta.permissions()).await;
+        }
+        tokio::fs::rename(&tmp, &path).await.with_context(|| format!("writing {}", path.display()))?;
+        Ok(format!("edited {}: replaced {found} occurrence{}", path.display(), if found == 1 { "" } else { "s" }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edit(old: &str, new: &str, all: bool) -> EditArgs {
+        EditArgs { path: "f".into(), old_string: old.into(), new_string: new.into(), replace_all: all }
+    }
+
+    #[test]
+    fn edit_needs_exactly_one_match_unless_replace_all() {
+        let text = "a\nb\na\n";
+        assert!(apply_edit(text, &edit("zzz", "x", false)).is_err());
+        assert!(apply_edit(text, &edit("a", "x", false)).unwrap_err().to_string().contains("2 times"));
+        assert_eq!(apply_edit(text, &edit("b", "x", false)).unwrap(), ("a\nx\na\n".into(), 1));
+        assert_eq!(apply_edit(text, &edit("a", "x", true)).unwrap(), ("x\nb\nx\n".into(), 2));
+        assert!(apply_edit(text, &edit("", "x", false)).is_err());
+        assert!(apply_edit(text, &edit("a", "a", false)).is_err());
+    }
+
+    #[test]
+    fn edit_matches_through_crlf_and_keeps_it() {
+        let text = "one\r\ntwo\r\nthree\r\n";
+        let (new, _) = apply_edit(text, &edit("one\ntwo", "1\n2\n2b", false)).unwrap();
+        assert_eq!(new, "1\r\n2\r\n2b\r\nthree\r\n");
+    }
 
     #[test]
     fn detects_paths_outside_the_working_directory() {

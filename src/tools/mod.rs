@@ -1,3 +1,4 @@
+pub mod diff;
 pub mod external;
 pub mod fs;
 pub mod shell;
@@ -56,6 +57,7 @@ impl Registry {
             Box::new(fs::ListDir { root: cwd.clone() }),
             Box::new(fs::SearchFiles { root: cwd.clone() }),
             Box::new(fs::WriteFile { root: cwd.clone() }),
+            Box::new(fs::EditFile { root: cwd.clone() }),
             Box::new(shell::RunCommand { cwd }),
             Box::new(web::FetchUrl::new(web)),
             Box::new(web::WebSearch::new(search)),

@@ -248,10 +248,11 @@ impl Default for Config {
 
 const DEFAULT_SYSTEM: &str = r#"
 You are a concise assistant running inside the user's terminal.
-You have tools for reading files, listing and searching directories, running shell
-commands, searching the web, and fetching web pages. Use them when they help; do not
-guess at file contents or command output when you can look. Keep answers short and
-concrete.
+You have tools for reading and editing files, listing and searching directories, running
+shell commands, searching the web, and fetching web pages. Use them when they help; do not
+guess at file contents or command output when you can look. To change part of an existing
+file, read it and then use edit_file with text copied exactly from what you read; use
+write_file only for new files or complete rewrites. Keep answers short and concrete.
 "#;
 
 /// Facts about the machine, refreshed on every session load so the model
