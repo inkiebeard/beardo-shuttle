@@ -33,6 +33,8 @@ pub struct LlamaCpp {
     /// How long a server may take to load its model.
     startup_timeout: Duration,
     server: Mutex<Option<Server>>,
+    /// Downloads go through Ollama, which keeps the store this reads.
+    ollama: crate::ollama::Client,
 }
 
 struct Server {
@@ -75,6 +77,7 @@ impl LlamaCpp {
             ctx: config.requested_num_ctx(),
             startup_timeout: Duration::from_secs(config.idle_timeout_secs),
             server: Mutex::new(None),
+            ollama: crate::ollama::Client::new(&config.host, Duration::from_secs(config.idle_timeout_secs)),
         }
     }
 
@@ -418,6 +421,18 @@ fn error_message(body: &str) -> String {
 
 #[async_trait]
 impl Backend for LlamaCpp {
+    /// Pulled by Ollama's server into the store llama-server reads; Ollama
+    /// has to be running for this, though not for using what it pulled.
+    async fn pull(&self, model: &str, events: &Events) -> Result<()> {
+        self.ollama.pull_model(model, events).await.map_err(|e| {
+            if e.to_string().contains("cannot reach ollama") {
+                e.context("pulling uses Ollama's server: start Ollama (llama-server then runs what it downloads)")
+            } else {
+                e
+            }
+        })
+    }
+
     async fn list_models(&self) -> Result<Vec<String>> {
         Ok(store::list())
     }

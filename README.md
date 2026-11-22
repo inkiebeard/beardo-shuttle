@@ -29,16 +29,25 @@ shuttle -y "run the tests and summarise"         # auto-approve shell/write tool
 shuttle --no-tools "plain chat"
 shuttle -t "..."                                 # show the model's thinking as it streams
 shuttle --no-think "..."                         # disable the thinking phase (faster)
-shuttle sessions | forget <name> | models | init
+shuttle sessions | forget <name> | models | pull <model> | init
 ```
 
-REPL commands: `/help /clear /compact /rewind /retry /branch /model /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /forget <name> /quit`.
+REPL commands: `/help /clear /compact /rewind /retry /branch /model /pull /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /forget <name> /quit`.
 
 `/model` with no argument prints the current model's card: family, parameter
 count, quantization, maximum context, capabilities, the model's own default
 sampling parameters, and the context window it is loaded with right now.
 `/model --list` lists every installed model with its capabilities, and
 `/model <name>` switches, warning if that model does not advertise tools.
+
+`/pull <model>` (or `shuttle pull <model>`) downloads a model: a name from the
+[Ollama library](https://ollama.com/library) such as `qwen3:4b`, or a GGUF on
+Hugging Face as `hf.co/<user>/<repo>:<quant>`. Progress shows as it goes, and
+Ctrl-C (Stop in the window) stops it; pulling the same model again resumes
+where it left off. In the window, **⬇ pull a model…** at the bottom of the
+model list starts the command in the input. Downloads go through Ollama, so
+it must be running to pull, even with the llama.cpp backend; once pulled, a
+model works with either backend and needs no network.
 
 While the model is working you can keep typing: each line you enter is queued
 (shown as `⏳ queued: …`) and runs in order once the current turn finishes.

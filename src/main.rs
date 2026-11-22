@@ -76,6 +76,8 @@ enum Cmd {
     Init,
     /// Invoke one tool directly with JSON arguments, for testing
     Tool { name: String, args: Option<String> },
+    /// Download a model, e.g. `qwen3:4b` or `hf.co/<user>/<repo>:<quant>`
+    Pull { name: String },
     /// Read text aloud with Piper, as the window does (tts.* settings apply)
     #[cfg(feature = "gui")]
     Say {
@@ -191,6 +193,18 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
             let registry = shell::build_registry(config)?;
             let tool = registry.get(&name).ok_or_else(|| anyhow::anyhow!("unknown tool `{name}`"))?;
             println!("{}", tool.call(args).await?);
+        }
+        Cmd::Pull { name } => {
+            let client = backend::make(config)?;
+            let (events, mut progress) = mpsc::unbounded_channel();
+            let mut view = ui::TerminalView::default();
+            match drive(client.pull(&name, &events), &mut progress, &mut view, config).await {
+                Some(result) => {
+                    result?;
+                    println!("pulled {name}");
+                }
+                None => eprintln!("{}", ui::dim("pull stopped; run it again to resume")),
+            }
         }
         Cmd::Init => {
             let path = Config::write_default()?;
@@ -442,6 +456,15 @@ impl Repl {
                 if let Some(res) = drive(compact, &mut self.events, &mut self.view, &shell.agent.config).await {
                     res?;
                     println!();
+                }
+            }
+            Outcome::Pull(name) => {
+                let shell = &self.shell;
+                let pull = shell::pull(&shell.agent, &name);
+                match drive(pull, &mut self.events, &mut self.view, &shell.agent.config).await {
+                    Some(Ok(lines)) => print_lines(&lines),
+                    Some(Err(e)) => eprintln!("{} {e:#}", ui::paint(ui::ERR, "error:")),
+                    None => eprintln!("{}", ui::dim("pull stopped; /pull it again to resume")),
                 }
             }
             Outcome::Rewound { prompt, retry, notes } => {

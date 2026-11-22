@@ -31,6 +31,10 @@ pub trait Backend: Send + Sync {
         events: &Events,
     ) -> Result<Message>;
 
+    /// Download `model` (an Ollama library name such as `qwen3:4b`, or
+    /// `hf.co/<user>/<repo>:<quant>`), reporting progress through `events`.
+    async fn pull(&self, model: &str, events: &Events) -> Result<()>;
+
     /// Every available model with its details, fetched concurrently.
     async fn list_cards(&self) -> Result<Vec<ModelCard>> {
         let names = self.list_models().await?;

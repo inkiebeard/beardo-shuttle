@@ -167,17 +167,7 @@ async fn worker(
         while cancel.try_recv().is_ok() {}
         let done = match request {
             Request::ListModels => {
-                let models = shell.agent.client.list_cards().await.map_err(|e| format!("{e:#}")).map(|cards| {
-                    cards
-                        .into_iter()
-                        .map(|c| ModelRow {
-                            capabilities: c.notable_capabilities().join(", "),
-                            size: c.details.parameter_size.clone(),
-                            name: c.name,
-                        })
-                        .collect()
-                });
-                let _ = updates.send(Update::Models(models));
+                let _ = updates.send(Update::Models(model_rows(&shell).await));
                 ctx.request_repaint();
                 continue;
             }
@@ -195,6 +185,20 @@ async fn worker(
                 Outcome::Quit => Done::Quit,
                 Outcome::Rewound { prompt, retry, notes } => {
                     Done::Rewound { entries: transcript_from(&shell.session), prompt, retry, notes }
+                }
+                Outcome::Pull(name) => {
+                    let result = tokio::select! {
+                        res = crate::shell::pull(&shell.agent, &name) => Some(res),
+                        _ = cancel.recv() => None,
+                    };
+                    let done = match result {
+                        None => Done::Output { lines: vec![(Tone::Dim, format!("pull of {name} stopped; /pull it again to resume"))], quiet: false },
+                        Some(Ok(lines)) => Done::Output { lines, quiet: false },
+                        Some(Err(e)) => Done::Output { lines: vec![(Tone::Error, format!("error: {e:#}"))], quiet: false },
+                    };
+                    // So the picker lists what arrived.
+                    let _ = updates.send(Update::Models(model_rows(&shell).await));
+                    done
                 }
                 Outcome::Compact => {
                     let result = tokio::select! {
@@ -235,6 +239,20 @@ async fn worker(
         }
         ctx.request_repaint();
     }
+}
+
+/// The installed models for the picker.
+async fn model_rows(shell: &Shell) -> Result<Vec<ModelRow>, String> {
+    shell.agent.client.list_cards().await.map_err(|e| format!("{e:#}")).map(|cards| {
+        cards
+            .into_iter()
+            .map(|c| ModelRow {
+                capabilities: c.notable_capabilities().join(", "),
+                size: c.details.parameter_size.clone(),
+                name: c.name,
+            })
+            .collect()
+    })
 }
 
 async fn finished(shell: &mut Shell, result: Option<Result<()>>) -> Done {
@@ -887,6 +905,7 @@ impl App {
         let current = self.state.snapshot.model.clone();
         let mut chosen = None;
         let mut refresh = false;
+        let mut pull = false;
         ui.add_enabled_ui(self.state.busy.is_none(), |ui| {
             egui::ComboBox::from_id_salt("model")
                 .selected_text(RichText::new(&current).color(USER_COLOR))
@@ -910,12 +929,22 @@ impl App {
                         }
                         ui.separator();
                         refresh = ui.button("↻ refresh list").clicked();
+                        pull = ui
+                            .button("⬇ pull a model…")
+                            .on_hover_text("Download one: an Ollama library name (qwen3:4b) or hf.co/<user>/<repo>:<quant>")
+                            .clicked();
                     }
                 });
         });
         if refresh {
             self.state.models = None;
             let _ = self.requests.send(Request::ListModels);
+        }
+        if pull {
+            // Started in the input, to name the model and press Enter.
+            self.state.input = "/pull ".into();
+            self.state.caret_to_end = true;
+            self.state.focus_input = true;
         }
         if let Some(name) = chosen {
             self.state.input = format!("/model {name}");

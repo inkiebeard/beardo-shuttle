@@ -203,8 +203,89 @@ impl Client {
     }
 }
 
+impl Client {
+    /// Download a model into Ollama's store, reporting progress through
+    /// `events` as `Event::Status`. A pull that is cut off resumes where it
+    /// stopped next time, since Ollama keeps the parts it has.
+    pub async fn pull_model(&self, model: &str, events: &Events) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/pull", self.host))
+            .json(&serde_json::json!({ "model": model, "stream": true }))
+            .send()
+            .await
+            .map_err(|e| self.explain(e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let message = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["error"].as_str().map(String::from));
+            bail!("{}", pull_error(model, &message.unwrap_or_else(|| format!("ollama returned {status}: {body}"))));
+        }
+        let _ = events.send(Event::Status(format!("{model}: starting download")));
+        let mut buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            buf.extend_from_slice(&chunk.map_err(|e| self.explain(e))?);
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
+                if let Some(e) = v["error"].as_str() {
+                    bail!("{}", pull_error(model, e));
+                }
+                if v["status"] == "success" {
+                    return Ok(());
+                }
+                if let Some(status) = pull_status(&v) {
+                    let _ = events.send(Event::Status(format!("{model}: {status}")));
+                }
+            }
+        }
+        bail!("ollama stopped before the pull of {model} finished; pulling again resumes it")
+    }
+}
+
+/// One line of Ollama's pull progress as a status: `pulling 6a0746a1ec1a ·
+/// 42% of 1.1 GB` while a part downloads, otherwise Ollama's own words.
+pub fn pull_status(v: &Value) -> Option<String> {
+    let status = v["status"].as_str()?;
+    match (v["completed"].as_u64(), v["total"].as_u64()) {
+        (Some(done), Some(total)) if total > 0 => {
+            Some(format!("{status} · {}% of {}", (done.min(total) * 100) / total, human_bytes(total)))
+        }
+        _ => Some(status.to_string()),
+    }
+}
+
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut size = n as f64;
+    let mut unit = 0;
+    while size >= 1000.0 && unit < UNITS.len() - 1 {
+        size /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 { format!("{n} B") } else { format!("{size:.1} {}", UNITS[unit]) }
+}
+
+/// Ollama's error for a name it can't find is about manifests; say what
+/// to do instead.
+fn pull_error(model: &str, message: &str) -> String {
+    if message.contains("file does not exist") || message.contains("manifest unknown") || message.contains("not found") {
+        format!(
+            "no model `{model}` to pull. Check the name at ollama.com/library (e.g. qwen3:4b), \
+             or use hf.co/<user>/<repo>:<quant> for a GGUF on Hugging Face"
+        )
+    } else {
+        format!("pulling {model}: {message}")
+    }
+}
+
 #[async_trait]
 impl Backend for Client {
+    async fn pull(&self, model: &str, events: &Events) -> Result<()> {
+        self.pull_model(model, events).await
+    }
+
     async fn list_models(&self) -> Result<Vec<String>> {
         #[derive(Deserialize)]
         struct Tags { models: Vec<Tag> }
@@ -319,5 +400,34 @@ impl Backend for Client {
         }
         let _ = events.send(Event::ResponseEnd);
         Ok(assembled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pull_progress_reads_as_a_status_line() {
+        let part = json!({ "status": "pulling 6a0746a1ec1a", "digest": "sha256:6a07", "total": 1_100_000_000u64, "completed": 462_000_000u64 });
+        assert_eq!(pull_status(&part).unwrap(), "pulling 6a0746a1ec1a · 42% of 1.1 GB");
+        assert_eq!(pull_status(&json!({ "status": "verifying sha256 digest" })).unwrap(), "verifying sha256 digest");
+        // A part not yet started reports no total.
+        assert_eq!(pull_status(&json!({ "status": "pulling abc", "total": 0, "completed": 0 })).unwrap(), "pulling abc");
+        assert!(pull_status(&json!({})).is_none());
+    }
+
+    #[test]
+    fn sizes_are_human() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(46_000_000), "46.0 MB");
+        assert_eq!(human_bytes(4_700_000_000), "4.7 GB");
+    }
+
+    #[test]
+    fn a_missing_model_gets_advice() {
+        assert!(pull_error("nope:1b", "pull model manifest: file does not exist").contains("ollama.com/library"));
+        assert_eq!(pull_error("x", "disk full"), "pulling x: disk full");
     }
 }

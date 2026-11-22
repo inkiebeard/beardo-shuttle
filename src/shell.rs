@@ -22,6 +22,7 @@ pub const HELP: &str = "\
 /model             show the current model's card
 /model --list      list installed models and their capabilities
 /model <name>      switch model
+/pull <model>      download a model, e.g. qwen3:4b or hf.co/<user>/<repo>:<quant>
 /tools             list registered tools
 /config            show the settings in effect
 /set               list this session's settings
@@ -77,6 +78,9 @@ pub enum Outcome {
     /// sends it again now (a turn streams, like /compact); without, it hands
     /// the text back for editing.
     Rewound { prompt: String, retry: bool, notes: Lines },
+    /// Download a model. The front end runs `pull`, since its progress
+    /// streams through events like a reply.
+    Pull(String),
     Quit,
 }
 
@@ -341,6 +345,8 @@ impl Shell {
                 Ok(lines) => lines,
                 Err(e) => say(Tone::Error, format!("cannot switch: {e:#}")),
             },
+            ("pull", None) => say(Tone::Error, "usage: /pull <model>, e.g. /pull qwen3:4b or /pull hf.co/<user>/<repo>:<quant>"),
+            ("pull", Some(name)) => return Ok(Outcome::Pull(name.to_string())),
             ("rewind", None) => self.prompt_list(),
             ("rewind", Some(arg)) => {
                 let (prompt, notes) = self.rewind(Some(prompt_number(arg)?), None, None).await?;
@@ -427,6 +433,14 @@ impl Shell {
         };
         Ok(Outcome::Show(lines))
     }
+}
+
+/// Download `name` with the session's backend, progress going out as
+/// events. Takes the agent alone so a front end can drive it while still
+/// reading the agent's config and events.
+pub async fn pull(agent: &Agent, name: &str) -> Result<Lines> {
+    agent.client.pull(name, &agent.events).await?;
+    Ok(vec![(Tone::Normal, format!("pulled {name}")), (Tone::Dim, format!("switch to it with /model {name}"))])
 }
 
 fn prompt_number(arg: &str) -> Result<usize> {
