@@ -181,12 +181,13 @@ function Install-Shuttle {
         if (-not (Test-Path $binCache)) {
             throw "no Rust toolchain to build with, and no prebuilt shuttle for $Plat in the cache"
         }
-        # No toolchain: use the program a previous run on this kind of machine built.
+        # No toolchain: use the programs a previous run on this kind of machine built.
         $binDir = Join-Path $Data 'bin'
         New-Item -ItemType Directory -Force $binDir | Out-Null
-        Copy-Item -Force $binCache (Join-Path $binDir 'shuttle.exe')
+        Copy-Item -Force (Join-Path (Split-Path $binCache) '*.exe') $binDir
         Add-UserPath $binDir
         Write-Note "installed the cached build into $binDir"
+        Add-StartMenuShortcut (Join-Path $binDir 'shuttlew.exe')
         return
     }
 
@@ -222,10 +223,24 @@ function Install-Shuttle {
         $env:RUSTFLAGS = $saved
     }
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-    $built = Join-Path $cargoHome 'bin\shuttle.exe'
     New-Item -ItemType Directory -Force (Split-Path $binCache) | Out-Null
-    Copy-Item -Force $built $binCache
+    foreach ($exe in 'shuttle.exe', 'shuttlew.exe') {
+        Copy-Item -Force (Join-Path $cargoHome "bin\$exe") (Split-Path $binCache)
+    }
     Write-Note "cached the build for other $Plat machines"
+    Add-StartMenuShortcut (Join-Path $cargoHome 'bin\shuttlew.exe')
+}
+
+# A Start menu entry that opens the window with no terminal beside it.
+function Add-StartMenuShortcut($target) {
+    if (-not (Test-Path $target)) { return }
+    $programs = [Environment]::GetFolderPath('Programs')
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $programs 'shuttle.lnk'))
+    $link.TargetPath = $target
+    $link.WorkingDirectory = $env:USERPROFILE
+    $link.Description = 'Local model shuttle'
+    $link.Save()
+    Write-Note 'added shuttle to the Start menu'
 }
 
 function Find-Shuttle {

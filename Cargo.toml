@@ -8,6 +8,12 @@ description = "Lightweight terminal <-> local model shuttle (Ollama or llama.cpp
 name = "shuttle"
 path = "src/main.rs"
 
+# Opens the window with no terminal beside it, for shortcuts (Windows).
+[[bin]]
+name = "shuttlew"
+path = "src/bin/shuttlew.rs"
+required-features = ["gui"]
+
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-std", "fs", "sync", "time", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip"] }

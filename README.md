@@ -123,7 +123,14 @@ terminal. It uses the same agent, sessions, settings and tools:
 ```bash
 cargo install --path . --features gui
 shuttle --gui                 # or: shuttle --gui -s myproj -m qwen3.5:4b
+shuttlew                      # the same with no terminal window (Windows); takes the same options
 ```
+
+`shuttle` is a console program, so on Windows starting it from a shortcut also
+opens a terminal. `shuttlew`, installed beside it, opens only the window: point
+shortcuts and taskbar pins at it. The setup script adds a Start menu entry for
+it. Since there's no terminal to show them, its start-up errors go to `gui.log`
+in shuttle's data directory.
 
 The window keeps the terminal's look (dark, monospace) but is a real GUI:
 selectable text, real table grids, collapsible thinking and tool arguments,
