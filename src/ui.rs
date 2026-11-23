@@ -328,7 +328,8 @@ impl TerminalView {
                 let _ = reply.send(false);
             }
             Event::ToolFailed(e) => eprintln!("{}", paint(ERR, &format!("  ✗ {e}"))),
-            Event::Status(text) => match &self.spinner {
+            // Progress already reads as a line of text, percentage included.
+            Event::Status(text) | Event::Progress { text, .. } => match &self.spinner {
                 Some(sp) => sp.set_label(&text),
                 None => self.spinner = Some(Spinner::start(&text)),
             },

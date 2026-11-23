@@ -26,6 +26,9 @@ pub enum Event {
     /// What the work before the reply is doing right now, such as a model
     /// server starting or the prompt being read. Each replaces the last; shown while waiting.
     Status(String),
+    /// How far a long job such as a model download has got: what it is
+    /// doing, and the share done when that is known. Each replaces the last.
+    Progress { text: String, fraction: Option<f32> },
     /// Something the user should know that is not part of the reply.
     Notice(String),
 }

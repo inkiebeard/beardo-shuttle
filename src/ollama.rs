@@ -205,7 +205,7 @@ impl Client {
 
 impl Client {
     /// Download a model into Ollama's store, reporting progress through
-    /// `events` as `Event::Status`. A pull that is cut off resumes where it
+    /// `events` as `Event::Progress`. A pull that is cut off resumes where it
     /// stopped next time, since Ollama keeps the parts it has.
     pub async fn pull_model(&self, model: &str, events: &Events) -> Result<()> {
         let resp = self
@@ -221,7 +221,8 @@ impl Client {
             let message = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["error"].as_str().map(String::from));
             bail!("{}", pull_error(model, &message.unwrap_or_else(|| format!("ollama returned {status}: {body}"))));
         }
-        let _ = events.send(Event::Status(format!("{model}: starting download")));
+        let _ = events.send(Event::Progress { text: format!("{model}: starting download"), fraction: None });
+        let mut progress = PullProgress::new(std::time::Instant::now());
         let mut buf = Vec::new();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
@@ -235,8 +236,8 @@ impl Client {
                 if v["status"] == "success" {
                     return Ok(());
                 }
-                if let Some(status) = pull_status(&v) {
-                    let _ = events.send(Event::Status(format!("{model}: {status}")));
+                if let Some((text, fraction)) = progress.update(&v, std::time::Instant::now()) {
+                    let _ = events.send(Event::Progress { text: format!("{model}: {text}"), fraction });
                 }
             }
         }
@@ -244,15 +245,62 @@ impl Client {
     }
 }
 
-/// One line of Ollama's pull progress as a status: `pulling 6a0746a1ec1a ·
-/// 42% of 1.1 GB` while a part downloads, otherwise Ollama's own words.
-pub fn pull_status(v: &Value) -> Option<String> {
-    let status = v["status"].as_str()?;
-    match (v["completed"].as_u64(), v["total"].as_u64()) {
-        (Some(done), Some(total)) if total > 0 => {
-            Some(format!("{status} · {}% of {}", (done.min(total) * 100) / total, human_bytes(total)))
+/// A pull's overall progress. Ollama reports each part of a model (its
+/// weights, template, licence...) on its own line with that part's bytes, so
+/// a per-line percentage starts over for every part; this adds them up.
+pub struct PullProgress {
+    /// Each part seen so far: digest, bytes done, bytes in all.
+    parts: Vec<(String, u64, u64)>,
+    /// Bytes parts already had when first seen. A resumed pull starts
+    /// part-way, and those bytes didn't arrive at this pull's speed.
+    resumed: u64,
+    started: std::time::Instant,
+}
+
+impl PullProgress {
+    pub fn new(started: std::time::Instant) -> Self {
+        Self { parts: vec![], resumed: 0, started }
+    }
+
+    /// Take one line of Ollama's progress: what to show, and the share done
+    /// when the line is about bytes. Between parts Ollama says what it is
+    /// doing ("pulling manifest", "verifying sha256 digest"), passed on as is.
+    pub fn update(&mut self, v: &Value, now: std::time::Instant) -> Option<(String, Option<f32>)> {
+        let status = v["status"].as_str()?;
+        let (Some(digest), Some(size)) = (v["digest"].as_str(), v["total"].as_u64().filter(|t| *t > 0)) else {
+            return Some((status.to_string(), None));
+        };
+        let completed = v["completed"].as_u64().unwrap_or(0).min(size);
+        match self.parts.iter_mut().find(|p| p.0 == digest) {
+            Some(part) => part.1 = completed,
+            None => {
+                self.resumed += completed;
+                self.parts.push((digest.to_string(), completed, size));
+            }
         }
-        _ => Some(status.to_string()),
+        let done: u64 = self.parts.iter().map(|p| p.1).sum();
+        let total: u64 = self.parts.iter().map(|p| p.2).sum();
+        let fraction = done as f32 / total as f32;
+        let mut text = format!("downloading · {}% · {} of {}", (fraction * 100.0) as u32, human_bytes(done), human_bytes(total));
+        let secs = now.duration_since(self.started).as_secs_f64();
+        let fresh = done.saturating_sub(self.resumed);
+        if secs >= 1.0 && fresh > 0 {
+            let rate = fresh as f64 / secs;
+            text.push_str(&format!(" · {}/s", human_bytes(rate as u64)));
+            if done < total {
+                text.push_str(&format!(" · {} left", human_duration((total - done) as f64 / rate)));
+            }
+        }
+        Some((text, Some(fraction)))
+    }
+}
+
+fn human_duration(secs: f64) -> String {
+    let s = secs.round() as u64;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
     }
 }
 
@@ -408,14 +456,42 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn part(digest: &str, completed: u64, total: u64) -> Value {
+        json!({ "status": format!("pulling {digest}"), "digest": digest, "total": total, "completed": completed })
+    }
+
     #[test]
-    fn pull_progress_reads_as_a_status_line() {
-        let part = json!({ "status": "pulling 6a0746a1ec1a", "digest": "sha256:6a07", "total": 1_100_000_000u64, "completed": 462_000_000u64 });
-        assert_eq!(pull_status(&part).unwrap(), "pulling 6a0746a1ec1a · 42% of 1.1 GB");
-        assert_eq!(pull_status(&json!({ "status": "verifying sha256 digest" })).unwrap(), "verifying sha256 digest");
-        // A part not yet started reports no total.
-        assert_eq!(pull_status(&json!({ "status": "pulling abc", "total": 0, "completed": 0 })).unwrap(), "pulling abc");
-        assert!(pull_status(&json!({})).is_none());
+    fn pull_progress_adds_up_the_parts_with_speed_and_time_left() {
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + std::time::Duration::from_secs(s);
+        let mut p = PullProgress::new(t0);
+        assert_eq!(p.update(&json!({ "status": "pulling manifest" }), at(0)).unwrap(), ("pulling manifest".into(), None));
+        // Too early for a speed.
+        let (text, f) = p.update(&part("a", 0, 900_000_000), at(0)).unwrap();
+        assert_eq!((text.as_str(), f), ("downloading · 0% · 0 B of 900.0 MB", Some(0.0)));
+        let (text, f) = p.update(&part("a", 450_000_000, 900_000_000), at(10)).unwrap();
+        assert_eq!(text, "downloading · 50% · 450.0 MB of 900.0 MB · 45.0 MB/s · 10s left");
+        assert_eq!(f, Some(0.5));
+        // A second part counts towards the whole, not a fresh 0%.
+        let (text, _) = p.update(&part("b", 100_000_000, 100_000_000), at(10)).unwrap();
+        assert!(text.starts_with("downloading · 55% · 550.0 MB of 1.0 GB"), "{text}");
+        assert_eq!(p.update(&json!({ "status": "verifying sha256 digest" }), at(20)).unwrap().1, None);
+    }
+
+    #[test]
+    fn a_resumed_pull_does_not_count_old_bytes_towards_its_speed() {
+        let t0 = std::time::Instant::now();
+        let mut p = PullProgress::new(t0);
+        p.update(&part("a", 800_000_000, 1_000_000_000), t0).unwrap();
+        let (text, _) = p.update(&part("a", 900_000_000, 1_000_000_000), t0 + std::time::Duration::from_secs(10)).unwrap();
+        assert!(text.ends_with("· 10.0 MB/s · 10s left"), "{text}");
+    }
+
+    #[test]
+    fn durations_are_human() {
+        assert_eq!(human_duration(9.4), "9s");
+        assert_eq!(human_duration(125.0), "2m 05s");
+        assert_eq!(human_duration(7300.0), "2h 01m");
     }
 
     #[test]

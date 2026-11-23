@@ -274,6 +274,8 @@ enum Entry {
     Tool(ToolEntry),
     Notice(String),
     Error(String),
+    /// A long job under way, such as a model download; gone once it ends.
+    Progress { text: String, fraction: Option<f32> },
 }
 
 #[derive(Default)]
@@ -658,6 +660,13 @@ impl State {
                 _ => self.entries.push(Entry::Error(e)),
             },
             Event::Status(text) => self.status = text,
+            Event::Progress { text, fraction } => {
+                self.status = "working".into();
+                match self.entries.last_mut() {
+                    Some(Entry::Progress { text: t, fraction: f }) => (*t, *f) = (text, fraction),
+                    _ => self.entries.push(Entry::Progress { text, fraction }),
+                }
+            }
             Event::Notice(text) => self.entries.push(Entry::Notice(text)),
         }
     }
@@ -666,6 +675,8 @@ impl State {
         self.end_reply();
         self.busy = None;
         self.status.clear();
+        // What a finished job reports replaces its progress bar.
+        self.entries.retain(|e| !matches!(e, Entry::Progress { .. }));
         // The transcript may be rebuilt below, which moves its entries.
         if matches!(done, Done::Cleared | Done::Opened { .. } | Done::Rewound { .. }) {
             self.speaking_entry = None;
@@ -1352,6 +1363,17 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
             Entry::Tool(tool) => draw_tool(ui, i, tool),
             Entry::Notice(text) => {
                 ui.label(RichText::new(text.as_str()).weak());
+            }
+            Entry::Progress { text, fraction } => {
+                ui.add_space(4.0);
+                // Without a fraction (between parts, verifying) the bar
+                // sweeps instead of filling.
+                ui.add(
+                    egui::ProgressBar::new(fraction.unwrap_or(0.0))
+                        .text(RichText::new(text.as_str()).small())
+                        .animate(fraction.is_none()),
+                );
+                ui.label(RichText::new("Stop or Esc to pause; pulling again resumes").small().weak());
             }
             Entry::Error(text) => {
                 ui.label(RichText::new(format!("error: {text}")).color(ui.visuals().error_fg_color));
