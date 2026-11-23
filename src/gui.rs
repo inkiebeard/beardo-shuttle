@@ -887,6 +887,13 @@ impl App {
                         self.quiet(format!("session {name}"));
                         close = true;
                     }
+                    if ui.button("🔊 Read aloud").on_hover_text("Read just the selected text").clicked() {
+                        // Not a whole reply, so no reply's button shows
+                        // "stop"; the top bar's stop button still does.
+                        self.speaker.speak(&text, &self.state.snapshot.tts);
+                        self.state.speaking_entry = None;
+                        close = true;
+                    }
                     if ui.button("📋 Copy").clicked() {
                         ui.ctx().copy_text(text.clone());
                         close = true;
