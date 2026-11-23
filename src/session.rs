@@ -36,6 +36,25 @@ pub fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Where the window notes the session it has open, to reopen next time.
+fn window_session_file() -> PathBuf {
+    data_dir().join("window-session")
+}
+
+/// The session the window last had open, if it is still there.
+pub fn last_in_window() -> Option<String> {
+    let name = std::fs::read_to_string(window_session_file()).ok()?.trim().to_string();
+    path_for(&name).ok()?.exists().then_some(name)
+}
+
+/// Note the session the window has open. Best effort: failing to only
+/// means the next launch opens "default".
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn remember_in_window(name: &str) {
+    let _ = std::fs::create_dir_all(data_dir());
+    let _ = std::fs::write(window_session_file(), name);
+}
+
 fn path_for(name: &str) -> Result<PathBuf> {
     check_name(name)?;
     Ok(sessions_dir().join(format!("{name}.json")))

@@ -132,6 +132,9 @@ shortcuts and taskbar pins at it. The setup script adds a Start menu entry for
 it. Since there's no terminal to show them, its start-up errors go to `gui.log`
 in shuttle's data directory.
 
+The window reopens the session it last had open; `-s <name>` opens another. (The
+REPL always starts in `default` unless given `-s`.)
+
 The window keeps the terminal's look (dark, monospace) but is a real GUI:
 selectable text, real table grids, collapsible thinking and tool arguments,
 and Approve/Deny buttons for tools that need confirmation. Enter sends,

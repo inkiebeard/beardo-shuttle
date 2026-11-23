@@ -29,9 +29,10 @@ use tools::Registry;
 #[derive(Parser)]
 #[command(name = "shuttle", version, about = "Terminal <-> Ollama shuttle with tools and memory")]
 struct Cli {
-    /// Session name to resume or create
-    #[arg(short, long, default_value = "default")]
-    session: String,
+    /// Session name to resume or create [default: "default"; the window
+    /// reopens the session it last had open]
+    #[arg(short, long)]
+    session: Option<String>,
     /// Override the model from config
     #[arg(short, long)]
     model: Option<String>,
@@ -104,7 +105,12 @@ async fn main() -> Result<()> {
     }
 
     interrupt::spawn_watcher();
-    let session = Session::load_or_new(&cli.session, &config.model, &config.system_prompt)?;
+    let name = match &cli.session {
+        Some(name) => name.clone(),
+        None if cli.gui => session::last_in_window().unwrap_or_else(|| "default".into()),
+        None => "default".into(),
+    };
+    let session = Session::load_or_new(&name, &config.model, &config.system_prompt)?;
     let (events_tx, events) = mpsc::unbounded_channel();
     let client = backend::make(&config)?;
     let agent = Agent::new(client, Registry { tools: vec![] }, config, events_tx);

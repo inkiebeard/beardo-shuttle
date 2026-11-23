@@ -32,6 +32,8 @@ const HEADING_COLOR: Color32 = Color32::from_rgb(200, 140, 220);
 /// the multi-threaded tokio runtime; blocks the calling thread.
 pub fn run(shell: Shell, events: mpsc::UnboundedReceiver<Event>) -> Result<()> {
     let title = format!("shuttle · {}", shell.session.name);
+    // So a window opened with -s comes back to that session too.
+    crate::session::remember_in_window(&shell.session.name);
     let app_state = State {
         entries: transcript_from(&shell.session),
         show_thinking: shell.agent.config.show_thinking,
@@ -560,6 +562,9 @@ impl App {
                     // /thinking changed the setting: follow it.
                     if snapshot.show_thinking != self.state.snapshot.show_thinking {
                         self.state.show_thinking = snapshot.show_thinking;
+                    }
+                    if snapshot.session != self.state.snapshot.session {
+                        crate::session::remember_in_window(&snapshot.session);
                     }
                     self.state.snapshot = *snapshot;
                 }
