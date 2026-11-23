@@ -36,6 +36,7 @@ pub const HELP: &str = "\
 /think on|off      enable/disable the model's thinking phase (session setting)
 /sessions          list saved sessions
 /session <name>    switch to a session, creating it if new
+/rename <new>      rename this session (/rename <old> <new> for another)
 /forget <name>     delete a saved session
 /quit              exit";
 
@@ -151,6 +152,17 @@ impl Shell {
     }
 
     /// Delete a saved session other than the open one.
+    /// Rename a saved session, the open one included: it carries on under
+    /// the new name.
+    fn rename_session(&mut self, old: &str, new: &str) -> Result<()> {
+        Session::rename(old, new)?;
+        if old == self.session.name {
+            self.session.name = new.to_string();
+            self.session.save()?;
+        }
+        Ok(())
+    }
+
     fn delete_session(&self, name: &str) -> Result<()> {
         if name == self.session.name {
             anyhow::bail!("can't delete the open session; switch to another first");
@@ -420,6 +432,17 @@ impl Shell {
             }
             ("session", None) => say(Tone::Normal, format!("session: {}", self.session.name)),
             ("session", Some(name)) => return Ok(Outcome::Opened(self.open_session(name).await?)),
+            ("rename", Some(args)) if args.split_whitespace().count() <= 2 => {
+                let mut words = args.split_whitespace().map(str::to_string);
+                let first = words.next().unwrap_or_default();
+                let (old, new) = match words.next() {
+                    Some(new) => (first, new),
+                    None => (self.session.name.clone(), first),
+                };
+                self.rename_session(&old, &new)?;
+                say(Tone::Normal, format!("renamed session `{old}` to `{new}`"))
+            }
+            ("rename", _) => say(Tone::Error, "usage: /rename <new> or /rename <old> <new>"),
             ("forget", None) => say(Tone::Error, "usage: /forget <name>"),
             ("forget", Some(name)) => {
                 self.delete_session(name)?;

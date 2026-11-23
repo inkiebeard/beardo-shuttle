@@ -441,6 +441,9 @@ struct State {
     new_session: String,
     /// A session the user asked to delete, awaiting confirmation.
     confirm_forget: Option<String>,
+    /// A session being renamed in the sidebar: its name, and the new name
+    /// as typed so far.
+    renaming: Option<(String, String)>,
     /// Text being typed into settings fields, by key.
     edits: HashMap<String, String>,
     /// The settings field that has focus, kept across snapshots.
@@ -1005,9 +1008,27 @@ impl App {
         ui.separator();
         let mut open = None;
         let mut forget = None;
+        let mut renaming = self.state.renaming.take();
+        let mut rename = None;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for (name, updated) in &self.state.snapshot.sessions {
                 let current = *name == self.state.snapshot.session;
+                if let Some((old, typed)) = renaming.as_mut().filter(|(old, _)| old == name) {
+                    // Edited in place: Enter renames, Esc or clicking away
+                    // leaves it as it was.
+                    let edit = ui.add(egui::TextEdit::singleline(typed).desired_width(f32::INFINITY));
+                    if !edit.has_focus() && !edit.lost_focus() {
+                        edit.request_focus();
+                    }
+                    if edit.lost_focus() {
+                        let new = typed.trim().to_string();
+                        if ui.input(|i| i.key_pressed(Key::Enter)) && !new.is_empty() && new != *old {
+                            rename = Some((old.clone(), new));
+                        }
+                        renaming = None;
+                    }
+                    continue;
+                }
                 let response = ui
                     .add_enabled(idle || current, egui::Button::selectable(current, name.as_str()))
                     .on_hover_text(format!("last used {updated}"));
@@ -1015,6 +1036,10 @@ impl App {
                     open = Some(name.clone());
                 }
                 response.context_menu(|ui| {
+                    if ui.add_enabled(idle, egui::Button::new("Rename…")).clicked() {
+                        renaming = Some((name.clone(), name.clone()));
+                        ui.close();
+                    }
                     if ui.add_enabled(!current && idle, egui::Button::new("Delete…")).clicked() {
                         forget = Some(name.clone());
                         ui.close();
@@ -1022,8 +1047,12 @@ impl App {
                 });
             }
         });
+        self.state.renaming = renaming;
         if let Some(name) = open {
             self.quiet(format!("session {name}"));
+        }
+        if let Some((old, new)) = rename {
+            self.quiet(format!("rename {old} {new}"));
         }
         if forget.is_some() {
             self.state.confirm_forget = forget;

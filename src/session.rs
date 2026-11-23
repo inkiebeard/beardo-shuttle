@@ -3,7 +3,7 @@ use crate::ollama::{Message, Role};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
@@ -23,14 +23,76 @@ fn sessions_dir() -> PathBuf {
 
 /// Session names become file names, so keep them to a plain, safe charset:
 /// no separators or leading dot that could escape the sessions directory.
-fn path_for(name: &str) -> Result<PathBuf> {
+fn check_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && !name.starts_with('.')
         && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if !ok {
         bail!("invalid session name `{name}`: use letters, digits, '-', '_' or '.'");
     }
+    Ok(())
+}
+
+fn path_for(name: &str) -> Result<PathBuf> {
+    check_name(name)?;
     Ok(sessions_dir().join(format!("{name}.json")))
+}
+
+fn list_in(dir: &Path) -> Result<Vec<(String, DateTime<Utc>)>> {
+    // Only the header is needed; serde skips the message bodies rather
+    // than allocating them.
+    #[derive(Deserialize)]
+    struct Header {
+        updated: DateTime<Utc>,
+    }
+    if !dir.exists() {
+        return Ok(vec![]);
+    }
+    let mut out = vec![];
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if check_name(name).is_err() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+        if let Ok(h) = serde_json::from_str::<Header>(&raw) {
+            out.push((name.to_string(), h.updated));
+        }
+    }
+    out.sort_by_key(|s| std::cmp::Reverse(s.1));
+    Ok(out)
+}
+
+fn rename_in(dir: &Path, old: &str, new: &str) -> Result<()> {
+    check_name(old)?;
+    check_name(new)?;
+    if old == new {
+        return Ok(());
+    }
+    // Case-blind, as Windows and macOS file names are; changing only the
+    // case of a session's own name is fine.
+    if list_in(dir)?.iter().any(|(n, _)| n.eq_ignore_ascii_case(new) && n != old) {
+        bail!("a session named `{new}` already exists");
+    }
+    let from = dir.join(format!("{old}.json"));
+    let to = dir.join(format!("{new}.json"));
+    if !from.exists() {
+        return Ok(());
+    }
+    std::fs::rename(&from, &to).with_context(|| format!("renaming {} to {}", from.display(), to.display()))?;
+    // Rewrite the name inside too, for anything reading the file alone.
+    // Nothing else changes: renaming isn't using it, so it keeps its place
+    // in the most-recent order.
+    let mut session: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&to)?)
+        .with_context(|| format!("parsing {}", to.display()))?;
+    session["name"] = new.into();
+    let tmp = to.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&session)?)?;
+    std::fs::rename(&tmp, &to).with_context(|| format!("writing {}", to.display()))
 }
 
 impl Session {
@@ -57,6 +119,9 @@ impl Session {
             .with_context(|| format!("reading {}", path.display()))?;
         let mut session: Session = serde_json::from_str(&raw)
             .with_context(|| format!("parsing {}", path.display()))?;
+        // The file name is the session's name, so a file renamed by hand
+        // saves back under its new name rather than its old one.
+        session.name = name.to_string();
         if session.model.is_empty() {
             session.model = default_model.to_string();
         }
@@ -210,30 +275,14 @@ impl Session {
     }
 
     pub fn list() -> Result<Vec<(String, DateTime<Utc>)>> {
-        // Only the header is needed; serde skips the message bodies rather
-        // than allocating them.
-        #[derive(Deserialize)]
-        struct Header {
-            name: String,
-            updated: DateTime<Utc>,
-        }
-        let dir = sessions_dir();
-        if !dir.exists() {
-            return Ok(vec![]);
-        }
-        let mut out = vec![];
-        for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(raw) = std::fs::read_to_string(&path) else { continue };
-            if let Ok(h) = serde_json::from_str::<Header>(&raw) {
-                out.push((h.name, h.updated));
-            }
-        }
-        out.sort_by_key(|s| std::cmp::Reverse(s.1));
-        Ok(out)
+        list_in(&sessions_dir())
+    }
+
+    /// Rename a saved session's file and the name inside it. A session never
+    /// saved has nothing on disk to move, which is fine. Fails if `new` is
+    /// invalid or already taken (a change of case alone is allowed).
+    pub fn rename(old: &str, new: &str) -> Result<()> {
+        rename_in(&sessions_dir(), old, new)
     }
 
     pub fn delete(name: &str) -> Result<()> {
@@ -352,5 +401,38 @@ mod tests {
         assert!(path_for("a/b").is_err());
         assert!(path_for(".hidden").is_err());
         assert!(path_for("my-proj_1.2").is_ok());
+    }
+
+    #[test]
+    fn renaming_moves_the_file_and_the_name_inside_it() {
+        let dir = std::env::temp_dir().join(format!("shuttle-rename-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| dir.join(format!("{name}.json"));
+        let mut s = Session::new("old", "m", "sys");
+        s.push_user("hello");
+        std::fs::write(file("old"), serde_json::to_vec(&s).unwrap()).unwrap();
+        std::fs::write(file("other"), serde_json::to_vec(&Session::new("other", "m", "sys")).unwrap()).unwrap();
+
+        // Taken (in any case) or invalid names are refused, leaving it be.
+        assert!(rename_in(&dir, "old", "other").is_err());
+        assert!(rename_in(&dir, "old", "OTHER").is_err());
+        assert!(rename_in(&dir, "old", "../x").is_err());
+        assert!(file("old").exists());
+
+        rename_in(&dir, "old", "new").unwrap();
+        assert!(!file("old").exists());
+        let moved: Session = serde_json::from_str(&std::fs::read_to_string(file("new")).unwrap()).unwrap();
+        assert_eq!(moved.name, "new");
+        assert_eq!(moved.prompts(), ["hello"]);
+        assert_eq!(moved.updated, s.updated, "renaming isn't use");
+
+        // A case change of its own name is allowed; one never saved is a no-op.
+        rename_in(&dir, "new", "New").unwrap();
+        rename_in(&dir, "unsaved", "fresh").unwrap();
+        let mut names: Vec<_> = list_in(&dir).unwrap().into_iter().map(|(n, _)| n).collect();
+        names.sort();
+        assert_eq!(names, ["New", "other"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

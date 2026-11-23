@@ -73,10 +73,10 @@ shuttle -y "run the tests and summarise"         # auto-approve shell/write tool
 shuttle --no-tools "plain chat"
 shuttle -t "..."                                 # show the model's thinking as it streams
 shuttle --no-think "..."                         # disable the thinking phase (faster)
-shuttle sessions | forget <name> | models | pull <model> | init
+shuttle sessions | rename <old> <new> | forget <name> | models | pull <model> | init
 ```
 
-REPL commands: `/help /clear /compact /rewind /retry /branch /model /pull /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /forget <name> /quit`.
+REPL commands: `/help /clear /compact /rewind /retry /branch /model /pull /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /rename <new> /forget <name> /quit`.
 
 `/model` with no argument prints the current model's card: family, parameter
 count, quantization, maximum context, capabilities, the model's own default
@@ -315,6 +315,11 @@ on disk; before each model call only the oldest turns that don't fit
 rounds are always sent). Reasoning from earlier turns is not kept. Session
 names may contain letters, digits, `-`, `_` and `.`. `/compact` asks the model to summarise the history into one
 turn when you want to free context without losing the thread.
+
+`/rename <new>` renames the open session, and `/rename <old> <new>` renames
+another (`shuttle rename <old> <new>` from the command line). In the window,
+right-click a session in the sidebar and choose **Rename…**. A session's name is
+its file name, so renaming the file by hand works too.
 
 ### Rewinding, retrying and branching
 

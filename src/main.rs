@@ -68,6 +68,8 @@ struct Cli {
 enum Cmd {
     /// List saved sessions
     Sessions,
+    /// Rename a saved session
+    Rename { old: String, new: String },
     /// Delete a saved session
     Forget { name: String },
     /// List models available on the Ollama host
@@ -173,6 +175,10 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
             for (name, updated) in Session::list()? {
                 println!("{name:<24} {}", updated.format("%Y-%m-%d %H:%M"));
             }
+        }
+        Cmd::Rename { old, new } => {
+            Session::rename(&old, &new)?;
+            println!("renamed session `{old}` to `{new}`");
         }
         Cmd::Forget { name } => {
             Session::delete(&name)?;
