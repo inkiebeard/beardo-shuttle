@@ -23,7 +23,10 @@ fn sessions_dir() -> PathBuf {
 
 /// Session names become file names, so keep them to a plain, safe charset:
 /// no separators or leading dot that could escape the sessions directory.
-fn check_name(name: &str) -> Result<()> {
+pub fn check_name(name: &str) -> Result<()> {
+    if name.chars().any(char::is_whitespace) {
+        bail!("session names can't contain spaces; use '-' or '_' instead");
+    }
     let ok = !name.is_empty()
         && !name.starts_with('.')
         && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
@@ -418,6 +421,8 @@ mod tests {
         assert!(rename_in(&dir, "old", "other").is_err());
         assert!(rename_in(&dir, "old", "OTHER").is_err());
         assert!(rename_in(&dir, "old", "../x").is_err());
+        let spaced = rename_in(&dir, "old", "my notes").unwrap_err().to_string();
+        assert!(spaced.contains("can't contain spaces"), "{spaced}");
         assert!(file("old").exists());
 
         rename_in(&dir, "old", "new").unwrap();

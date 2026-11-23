@@ -442,7 +442,10 @@ impl Shell {
                 self.rename_session(&old, &new)?;
                 say(Tone::Normal, format!("renamed session `{old}` to `{new}`"))
             }
-            ("rename", _) => say(Tone::Error, "usage: /rename <new> or /rename <old> <new>"),
+            ("rename", Some(_)) => {
+                say(Tone::Error, "session names can't contain spaces; use '-' or '_' instead (/rename <new> or /rename <old> <new>)")
+            }
+            ("rename", None) => say(Tone::Error, "usage: /rename <new> or /rename <old> <new>"),
             ("forget", None) => say(Tone::Error, "usage: /forget <name>"),
             ("forget", Some(name)) => {
                 self.delete_session(name)?;

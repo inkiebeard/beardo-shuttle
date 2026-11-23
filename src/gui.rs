@@ -1010,22 +1010,39 @@ impl App {
         let mut forget = None;
         let mut renaming = self.state.renaming.take();
         let mut rename = None;
+        let sessions = &self.state.snapshot.sessions;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for (name, updated) in &self.state.snapshot.sessions {
+            for (name, updated) in sessions {
                 let current = *name == self.state.snapshot.session;
                 if let Some((old, typed)) = renaming.as_mut().filter(|(old, _)| old == name) {
                     // Edited in place: Enter renames, Esc or clicking away
                     // leaves it as it was.
                     let edit = ui.add(egui::TextEdit::singleline(typed).desired_width(f32::INFINITY));
-                    if !edit.has_focus() && !edit.lost_focus() {
-                        edit.request_focus();
+                    // Checked as it is typed, so a bad name is caught here
+                    // rather than failing once sent.
+                    let new = typed.trim().to_string();
+                    let problem = if new == *old {
+                        None
+                    } else if let Err(e) = crate::session::check_name(&new) {
+                        Some(e.to_string())
+                    } else if sessions.iter().any(|(n, _)| n.eq_ignore_ascii_case(&new) && n != old) {
+                        Some(format!("`{new}` is taken"))
+                    } else {
+                        None
+                    };
+                    if let Some(problem) = &problem {
+                        ui.label(RichText::new(problem).small().color(ui.visuals().error_fg_color));
                     }
-                    if edit.lost_focus() {
-                        let new = typed.trim().to_string();
-                        if ui.input(|i| i.key_pressed(Key::Enter)) && !new.is_empty() && new != *old {
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if enter && problem.is_some() {
+                        // Stay open to fix it; focus returns next frame.
+                    } else if edit.lost_focus() {
+                        if enter && new != *old {
                             rename = Some((old.clone(), new));
                         }
                         renaming = None;
+                    } else if !edit.has_focus() {
+                        edit.request_focus();
                     }
                     continue;
                 }
