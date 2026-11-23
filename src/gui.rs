@@ -1303,6 +1303,13 @@ fn set_style(ctx: &egui::Context) {
         .into();
         style.spacing.item_spacing.y = 6.0;
     });
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        // A shade darker than egui's grey 27, for more contrast with the
+        // text. The input (extreme_bg, grey 10) still reads as its own area.
+        let bg = Color32::from_gray(20);
+        style.visuals.panel_fill = bg;
+        style.visuals.window_fill = bg;
+    });
 }
 
 fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
