@@ -5,6 +5,50 @@ Ollama or by llama.cpp. It
 gives the model tools (files, shell, web), keeps per-session memory on disk, and
 lets you bolt on new integrations with a few lines of config or Rust.
 
+## Quick setup
+
+One script sets up a whole machine: Ollama, `shuttle` with its window,
+[Piper](#reading-aloud) and the voices in [setup/voices.txt](setup/voices.txt),
+and the models in [setup/models.txt](setup/models.txt) (`qwen3.5:4b`,
+`gemma4:e4b`, `lfm3-omni`).
+
+```bash
+powershell -ExecutionPolicy Bypass -File setup\setup.ps1   # Windows
+sh setup/setup.sh                                          # macOS, Linux
+```
+
+Everything it downloads is kept in `setup/cache/` and reused, so after one run
+this folder can set up another machine with no network. Copy the repo to an SSD,
+run the script once while online, then run it on each new machine with
+`-Offline` (`--offline`). Running it again is safe: it skips what is installed,
+resumes cut-off downloads, and rebuilds only after code changes.
+
+The cache holds:
+
+- **Crates:** the Rust crates, vendored so the build needs no network.
+- **Prebuilt program:** `shuttle` for each OS and CPU it was built on. A machine
+  of the same kind needs no Rust at all.
+- **Downloads:** the Piper and Ollama downloads, and the voices.
+- **Models:** copied from Ollama's store. They are most of its size, about
+  12 GB for the three; `-NoExport` (`--no-export`) leaves them out.
+- **Build files:** the build's working files.
+
+`-AllPlatforms` (`--all-platforms`) also caches Piper and Ollama for the other
+OSes. Without Rust on the target machine, that OS still needs a cached build,
+so run the script on one machine of each kind while online.
+
+| Option (Windows / macOS, Linux) | Effect |
+| --- | --- |
+| `-Offline` / `--offline` | Use only the cache |
+| `-Models a,b` / `--models "a b"` | Set up these models instead of the list |
+| `-SkipBuild`, `-SkipVoices`, `-SkipModels` / `--skip-…` | Leave that part alone; skipping models also leaves Ollama alone |
+| `-Cache DIR` / `--cache DIR` | Keep the cache elsewhere |
+
+Online, a machine with no Rust gets it through rustup. Windows also needs the
+Visual Studio C++ build tools, which winget installs; this is a large download.
+On Linux the build also needs a C compiler and the ALSA headers. The script
+installs them with apt, dnf, pacman or zypper, which asks for sudo.
+
 ## Build
 
 ```bash

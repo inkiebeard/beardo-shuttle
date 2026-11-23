@@ -1,0 +1,5 @@
+# The setup scripts run straight from a copy of this folder (an SSD, say),
+# so their line endings must suit their shell whatever checked them out.
+*.sh  text eol=lf
+*.ps1 text eol=crlf
+setup/*.txt text eol=lf

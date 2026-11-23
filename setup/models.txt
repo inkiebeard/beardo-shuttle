@@ -1,0 +1,7 @@
+# Models the setup scripts pull through Ollama, one per line. Any name
+# `ollama pull` accepts works, including hf.co/<user>/<repo>:<quant>.
+# Lines starting with # are ignored.
+
+qwen3.5:4b          # the config default: tools and thinking, 3.4 GB
+gemma4:e4b          # Google's on-device Gemma 4, effective 4B, 6.6 GB
+lfm3-omni:latest    # Liquid's LFM3 omni, small and quick, 2 GB

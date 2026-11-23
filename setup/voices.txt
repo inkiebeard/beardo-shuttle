@@ -1,0 +1,15 @@
+# Piper voices the setup scripts fetch, one per line, from
+# https://huggingface.co/rhasspy/piper-voices (pinned to v1.0.0, whose
+# exports the 2023 Piper release can read). The name is
+# <locale>-<speaker>-<quality>. Lines starting with # are ignored.
+
+en_GB-alan-medium                     # British, male
+en_GB-cori-high                       # British, female
+en_GB-northern_english_male-medium    # Northern English, male
+en_US-lessac-medium                   # American, female
+en_US-kristin-medium                  # American, female
+en_US-ljspeech-high                   # American, female, audiobook style
+en_US-ryan-high                       # American, male
+en_US-norman-medium                   # American, male, deeper
+en_US-john-medium                     # American, male
+en_US-kusal-medium                    # Indian-accented English, male
