@@ -28,7 +28,12 @@ pub enum Event {
     Status(String),
     /// How far a long job such as a model download has got: what it is
     /// doing, and the share done when that is known. Each replaces the last.
-    Progress { text: String, fraction: Option<f32> },
+    Progress {
+        text: String,
+        /// Only the window draws it, as a bar.
+        #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+        fraction: Option<f32>,
+    },
     /// Something the user should know that is not part of the reply.
     Notice(String),
 }
