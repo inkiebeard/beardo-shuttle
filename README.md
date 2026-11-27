@@ -138,7 +138,10 @@ REPL always starts in `default` unless given `-s`.)
 The window keeps the terminal's look (dark, monospace) but is a real GUI:
 selectable text, real table grids, collapsible thinking and tool arguments,
 and Approve/Deny buttons for tools that need confirmation. Enter sends,
-Shift+Enter adds a line, and Esc (or Stop) cancels a turn. Every slash command
+Shift+Enter adds a line, and Esc (or Stop) cancels a turn. As in the terminal,
+messages entered while a turn runs are queued and sent in order after it. They
+are listed above the input, where ✎ takes one back to change it and ✕ drops it.
+Every slash command
 works as in the terminal. A sidebar (☰) lists sessions to switch between,
 create or delete; the model name in the top bar is a picker; and the settings
 panel (⚙) edits this session's settings, including a multi-line editor for

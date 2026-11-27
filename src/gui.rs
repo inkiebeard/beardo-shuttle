@@ -27,6 +27,8 @@ const CODE_COLOR: Color32 = Color32::from_rgb(130, 200, 130);
 const TOOL_COLOR: Color32 = Color32::from_rgb(220, 180, 90);
 const USER_COLOR: Color32 = Color32::from_rgb(110, 190, 210);
 const HEADING_COLOR: Color32 = Color32::from_rgb(200, 140, 220);
+/// Magenta, as the terminal shows queued lines.
+const QUEUED_COLOR: Color32 = Color32::from_rgb(215, 120, 190);
 
 /// Open the window and run until it is closed. Must be called from within
 /// the multi-threaded tokio runtime; blocks the calling thread.
@@ -472,6 +474,9 @@ struct State {
     rewind_request: Option<(usize, String, How)>,
     /// A prompt to send as soon as the window is idle (a retry).
     resend: Option<String>,
+    /// Prompts and commands entered while a turn ran, sent in order once
+    /// it is over.
+    queue: std::collections::VecDeque<String>,
     /// Where the prompts were drawn last frame; a right-click there opens
     /// the prompt's menu rather than the selected-text one.
     prompt_rects: Vec<egui::Rect>,
@@ -592,13 +597,19 @@ impl App {
         }
     }
 
+    /// Send what is in the input, or queue it while a turn runs, as the
+    /// terminal does.
     fn send(&mut self) {
         let text = self.state.input.trim().to_string();
-        if text.is_empty() || self.state.busy.is_some() {
+        if text.is_empty() {
             return;
         }
         self.state.input.clear();
-        self.send_text(text);
+        if self.state.busy.is_some() {
+            self.state.queue.push_back(text);
+        } else {
+            self.send_text(text);
+        }
     }
 
     /// Send a prompt or command that isn't (or is no longer) in the input.
@@ -787,6 +798,13 @@ impl eframe::App for App {
                 let _ = self.requests.send(Request::Rewind { n, expect, how });
             }
         }
+        // What was typed during the last turn runs next, one at a time, and
+        // carries on after a cancel or an error as the terminal does.
+        if self.state.busy.is_none() {
+            if let Some(next) = self.state.queue.pop_front() {
+                self.send_text(next);
+            }
+        }
         self.read_aloud(ui.ctx());
         if self.state.quit {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -812,6 +830,9 @@ impl eframe::App for App {
             .resizable(false)
             .exact_size(height)
             .show(ui, |ui| self.input_bar(ui, height, range));
+        if !self.state.queue.is_empty() {
+            egui::Panel::bottom("queue").resizable(false).show(ui, |ui| self.queue_bar(ui));
+        }
         if self.state.show_sessions {
             egui::Panel::left("sessions").default_size(200.0).size_range(140.0..=360.0).show(ui, |ui| self.sessions_panel(ui));
         }
@@ -1330,13 +1351,24 @@ impl App {
         let rows = ((((height - 4.0) / line) + 0.25).floor() as usize).max(2);
         ui.horizontal_top(|ui| {
             let busy = self.state.busy.is_some();
-            let button = if busy { "Stop" } else { "Send" };
+            // While a turn runs, text in the box is queued and an empty box
+            // means the button stops the turn.
+            let queue = busy && !self.state.input.trim().is_empty();
+            let button = match (busy, queue) {
+                (false, _) => "Send",
+                (true, true) => "Queue",
+                (true, false) => "Stop",
+            };
             let width = ui.available_width() - 70.0;
             let edit = egui::TextEdit::multiline(&mut self.state.input)
                 .id(id)
                 .desired_rows(rows)
                 .desired_width(width - 12.0)
-                .hint_text(if busy { "working… (Esc to stop)" } else { "Message or /command · Enter to send · Shift+Enter for a newline" });
+                .hint_text(if busy {
+                    "working… · Enter queues a message for after it · Esc to stop"
+                } else {
+                    "Message or /command · Enter to send · Shift+Enter for a newline"
+                });
             let response = egui::ScrollArea::vertical()
                 .id_salt("prompt_scroll")
                 .max_height(height)
@@ -1357,7 +1389,7 @@ impl App {
                 self.state.focus_input = false;
             }
             if ui.add_sized([60.0, 40.0], egui::Button::new(button)).clicked() {
-                if busy {
+                if busy && !queue {
                     let _ = self.cancel.send(());
                 } else {
                     self.send();
@@ -1367,6 +1399,60 @@ impl App {
         ui.add_space(4.0);
         if enter {
             self.send();
+        }
+    }
+
+    /// What is waiting to be sent, above the input: each can be taken back
+    /// into the input to change it, or dropped.
+    fn queue_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        let mut edit = None;
+        let mut drop = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("queued · {} to send after this turn", self.state.queue.len())).small().weak());
+            if self.state.queue.len() > 1 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("clear all").clicked() {
+                        drop = Some(None);
+                    }
+                });
+            }
+        });
+        let input_free = self.state.input.trim().is_empty();
+        for (i, text) in self.state.queue.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.small_button("✕").on_hover_text("Don't send this").clicked() {
+                    drop = Some(Some(i));
+                }
+                let back = ui
+                    .add_enabled(input_free, egui::Button::new("✎").small())
+                    .on_hover_text("Take it back into the input to change it")
+                    .on_disabled_hover_text("Empty the input first");
+                if back.clicked() {
+                    edit = Some(i);
+                }
+                ui.label(RichText::new("⏳").color(QUEUED_COLOR));
+                // One line each; the whole text shows on hover.
+                let first = text.lines().next().unwrap_or_default();
+                let more = if text.lines().nth(1).is_some() { " …" } else { "" };
+                ui.add(Label::new(RichText::new(format!("{first}{more}")).color(QUEUED_COLOR)).truncate())
+                    .on_hover_text(text.as_str());
+            });
+        }
+        ui.add_space(2.0);
+        if let Some(i) = edit {
+            if let Some(text) = self.state.queue.remove(i) {
+                self.state.input = text;
+                self.state.caret_to_end = true;
+                self.state.focus_input = true;
+            }
+        }
+        match drop {
+            Some(Some(i)) => {
+                self.state.queue.remove(i);
+            }
+            Some(None) => self.state.queue.clear(),
+            None => {}
         }
     }
 }
