@@ -459,6 +459,9 @@ struct State {
     /// Where the pointer was when the menu was asked for, until the text
     /// arrives next frame.
     menu_requested_at: Option<egui::Pos2>,
+    /// A right-click over selected transcript text, kept from egui so the
+    /// selection survives it; it opens the selection menu.
+    right_click: Option<egui::Pos2>,
     /// Put the caret at the end of the input on the next frame.
     caret_to_end: bool,
     /// The transcript's area last frame, for telling where a right-click was.
@@ -738,6 +741,32 @@ impl State {
 }
 
 impl eframe::App for App {
+    /// A right-click over selected transcript text is taken out of the input
+    /// before egui sees it: egui treats any press on a label as the start of
+    /// a new selection, which would collapse the one the menu is for.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let has_selection = ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
+        if !has_selection {
+            return;
+        }
+        let over_transcript = |at: egui::Pos2| {
+            self.state.transcript_rect.is_some_and(|r| r.contains(at)) && !self.state.prompt_rects.iter().any(|r| r.contains(at))
+        };
+        let mut released_at = None;
+        raw_input.events.retain(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, .. } if over_transcript(*pos) => {
+                if !pressed {
+                    released_at = Some(*pos);
+                }
+                false
+            }
+            _ => true,
+        });
+        if released_at.is_some() {
+            self.state.right_click = released_at;
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.pump();
         if let Some(prompt) = self.state.resend.take() {
@@ -862,16 +891,13 @@ impl App {
                 self.state.selection_menu = Some((at, text));
             }
         }
+        // Only right-clicks over selected transcript text land here; see
+        // `raw_input_hook`, which keeps them from egui.
+        let Some(at) = self.state.right_click.take() else { return };
         let ctx = ui.ctx().clone();
-        let clicked_at = ctx.input(|i| i.pointer.secondary_clicked().then(|| i.pointer.interact_pos()).flatten());
-        let Some(at) = clicked_at else { return };
-        let has_selection = ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
-        let on_prompt = self.state.prompt_rects.iter().any(|r| r.contains(at));
-        if has_selection && !on_prompt && self.state.transcript_rect.is_some_and(|r| r.contains(at)) {
-            self.grab.request(&ctx);
-            self.state.menu_requested_at = Some(at);
-            ctx.request_repaint();
-        }
+        self.grab.request(&ctx);
+        self.state.menu_requested_at = Some(at);
+        ctx.request_repaint();
     }
 
     fn selection_menu(&mut self, ui: &mut egui::Ui) {
