@@ -475,6 +475,12 @@ struct State {
     /// Where the prompts were drawn last frame; a right-click there opens
     /// the prompt's menu rather than the selected-text one.
     prompt_rects: Vec<egui::Rect>,
+    /// How tall each entry was when last drawn, so entries out of view are
+    /// passed over as blank space instead of laid out every frame. None
+    /// until drawn once.
+    heights: Vec<Option<f32>>,
+    /// The width and thinking setting `heights` were measured at.
+    heights_key: (f32, bool),
     /// The reply being read aloud, by its place in `entries`.
     speaking_entry: Option<usize>,
     /// A reply's read-aloud button was pressed.
@@ -686,6 +692,8 @@ impl State {
         self.end_reply();
         self.busy = None;
         self.status.clear();
+        // Entries may move or be replaced below; measure them all again.
+        self.heights.clear();
         // What a finished job reports replaces its progress bar.
         self.entries.retain(|e| !matches!(e, Entry::Progress { .. }));
         // The transcript may be rebuilt below, which moves its entries.
@@ -813,8 +821,8 @@ impl eframe::App for App {
         self.watch_selection(ui);
         egui::CentralPanel::default().show(ui, |ui| {
             self.state.transcript_rect = Some(ui.max_rect());
-            ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
-                draw_transcript(ui, &mut self.state);
+            ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).show_viewport(ui, |ui, viewport| {
+                draw_transcript(ui, &mut self.state, viewport);
             });
         });
         self.selection_menu(ui);
@@ -1393,8 +1401,26 @@ fn set_style(ctx: &egui::Context) {
     });
 }
 
-fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
+/// Only entries in or near `viewport` (the visible part of the scroll area,
+/// from the top of the transcript) are laid out. The rest take the height
+/// they had when last drawn, so a long session costs no more memory or time
+/// per frame than a short one.
+fn draw_transcript(ui: &mut egui::Ui, state: &mut State, viewport: egui::Rect) {
     let show_thinking = state.show_thinking;
+    let key = (ui.available_width(), show_thinking);
+    if (key.0 - state.heights_key.0).abs() > 0.5 || key.1 != state.heights_key.1 {
+        state.heights.clear();
+        state.heights_key = key;
+    }
+    state.heights.resize(state.entries.len(), None);
+    // A screen above and below is drawn too, so scrolling, and selecting
+    // text past the edge, find it already there.
+    let near = viewport.expand2(egui::vec2(0.0, viewport.height()));
+    let top = ui.cursor().top();
+    // The newest entries may be changing (a reply streaming in), so they
+    // are always measured.
+    let always = state.entries.len().saturating_sub(2);
+    let mut heights = std::mem::take(&mut state.heights);
     let idle = state.busy.is_none();
     let models: Vec<String> = match &state.models {
         Some(Ok(rows)) => rows.iter().map(|r| r.name.clone()).collect(),
@@ -1409,6 +1435,17 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
     let speaking = state.speaking_entry;
     let mut speech = None;
     for (i, entry) in state.entries.iter_mut().enumerate() {
+        let start = ui.cursor().top();
+        if let Some(h) = heights[i].filter(|_| i < always) {
+            let at = start - top;
+            if at + h < near.top() || at > near.bottom() {
+                if matches!(entry, Entry::User(text) if !text.starts_with('/')) {
+                    prompt_no += 1;
+                }
+                ui.add_space(h);
+                continue;
+            }
+        }
         match entry {
             Entry::User(text) => {
                 ui.add_space(8.0);
@@ -1474,7 +1511,9 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State) {
                 ui.label(RichText::new(format!("error: {text}")).color(ui.visuals().error_fg_color));
             }
         }
+        heights[i] = Some(ui.cursor().top() - start);
     }
+    state.heights = heights;
     state.prompt_rects = prompt_rects;
     if picked.is_some() {
         state.rewind_request = picked;
