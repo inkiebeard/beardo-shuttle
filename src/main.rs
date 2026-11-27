@@ -93,7 +93,10 @@ enum Cmd {
     },
 }
 
-#[tokio::main]
+// The work is waiting on the model, processes and the network, so two
+// workers are plenty; the default is one per CPU core, each with its own
+// stack. The window needs this runtime to be multi-threaded (see gui::run).
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let mut base = Config::load()?;
