@@ -231,6 +231,33 @@ Some models Ollama ships in a form only Ollama can read (`qwen3.5` at the
 time of writing); llama-server then fails to load them and shuttle says so. A
 GGUF of the same model from Hugging Face usually works.
 
+### LoRA adapters
+
+A LoRA adapter can be added to a model in two ways. Both work only with the
+llamacpp backend.
+
+- **Built into an Ollama model.** A model made with `ollama create` from a
+  Modelfile with an `ADAPTER` line (`FROM qwen3:4b` then
+  `ADAPTER ./style.gguf`) carries its adapter. shuttle loads it at full
+  strength with the model, as Ollama does.
+- **Listed in the config.** These are added on top, at the strength you give
+  (`scale`, 1 by default). `model` keeps an adapter to one model. Without it,
+  the adapter goes with every model.
+
+```toml
+[[lora]]
+path = "C:/loras/style.gguf"
+scale = 0.8
+model = "qwen3:4b"
+```
+
+An adapter must be a GGUF made for that exact base model. llama.cpp's
+`convert_lora_to_gguf.py` converts a Hugging Face (PEFT) adapter. The ready
+notice names the adapters in use (`LoRA style.gguf ×0.8`). Changing `lora` or
+`llama_args`, in the config or with `/set`, stops the running llama-server,
+and the next prompt starts it again with the new settings. The Ollama backend
+ignores `lora`: there, build the adapter into a model with `ollama create`.
+
 ## Thinking models
 
 Reasoning models such as qwen3.5 stream a separate `thinking` field before the
@@ -363,6 +390,7 @@ backend = "ollama"     # or "llamacpp"
 host = "http://localhost:11434"
 llama_server = "llama-server"
 llama_args = []
+lora = []              # LoRA adapters for llamacpp; see "LoRA adapters"
 model = "qwen3.5:4b"
 system_prompt = "..."
 context_tokens = 24000

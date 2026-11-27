@@ -15,6 +15,10 @@ pub struct Config {
     /// Extra arguments for `llama-server`, after shuttle's own, e.g.
     /// `["--n-gpu-layers", "20"]`.
     pub llama_args: Vec<String>,
+    /// LoRA adapters for the llamacpp backend, on top of any the model was
+    /// made with, e.g. `[{ path = "C:/loras/style.gguf", scale = 0.8,
+    /// model = "qwen3:4b" }]`. One with a `model` only goes with that model.
+    pub lora: Vec<LoraConfig>,
     pub model: String,
     pub system_prompt: String,
     /// Approximate context budget in tokens; older turns are dropped past this.
@@ -51,6 +55,33 @@ pub struct Config {
     pub options: toml::value::Table,
     /// Settings for the web_search tool.
     pub search: SearchConfig,
+}
+
+/// A LoRA adapter: a GGUF file made for the model it is used with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoraConfig {
+    pub path: String,
+    /// How strongly it applies: 1 in full, 0 not at all.
+    #[serde(default = "full_strength")]
+    pub scale: f32,
+    /// Only with this model; any model when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+fn full_strength() -> f32 {
+    1.0
+}
+
+impl Config {
+    /// The configured adapters that go with `model`.
+    pub fn loras_for(&self, model: &str) -> Vec<LoraConfig> {
+        self.lora
+            .iter()
+            .filter(|l| l.model.as_deref().is_none_or(|m| crate::ollama::same_model(m, model)))
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +319,7 @@ impl Default for Config {
             host: "http://localhost:11434".into(),
             llama_server: "llama-server".into(),
             llama_args: vec![],
+            lora: vec![],
             model: "qwen3.5:4b".into(),
             system_prompt: DEFAULT_SYSTEM.trim().into(),
             context_tokens: 24_000,
@@ -439,6 +471,23 @@ mod tests {
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert_eq!(c.search.provider, SearchProvider::Brave);
         assert_eq!(c.context_tokens, 24_000);
+    }
+
+    #[test]
+    fn loras_come_from_the_config_or_a_set_and_keep_to_their_model() {
+        let c: Config = toml::from_str(
+            "[[lora]]\npath = \"a.gguf\"\n[[lora]]\npath = \"b.gguf\"\nscale = 0.5\nmodel = \"qwen3:4b\"",
+        )
+        .unwrap();
+        assert_eq!(c.lora[0].scale, 1.0);
+        let paths = |m: &str| c.loras_for(m).into_iter().map(|l| l.path).collect::<Vec<_>>();
+        assert_eq!(paths("qwen3:4b"), ["a.gguf", "b.gguf"]);
+        assert_eq!(paths("gemma4:e4b"), ["a.gguf"]);
+
+        let set = Config::default()
+            .with_setting("lora", &parse_setting_value("[{ path = \"c.gguf\", scale = 0.3 }]"))
+            .unwrap();
+        assert_eq!(set.lora, [LoraConfig { path: "c.gguf".into(), scale: 0.3, model: None }]);
     }
 
     #[test]

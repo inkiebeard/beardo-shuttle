@@ -8,7 +8,7 @@
 //! another model replaces it, and it stops when shuttle does.
 
 use crate::backend::Backend;
-use crate::config::Config;
+use crate::config::{Config, LoraConfig};
 use crate::events::{Event, Events};
 use crate::repeat::LoopGuard;
 use crate::ollama::{ChatOptions, FunctionCall, Message, ModelCard, ModelDetails, Role, RunningModel, ToolCall};
@@ -29,6 +29,8 @@ pub struct LlamaCpp {
     http: reqwest::Client,
     program: String,
     extra_args: Vec<String>,
+    /// Every configured adapter; `start` picks the ones for its model.
+    config: Config,
     /// `-c`: the context window asked for, from `num_ctx` under [options].
     ctx: Option<u64>,
     /// How long a server may take to load its model.
@@ -75,6 +77,7 @@ impl LlamaCpp {
                 .expect("http client"),
             program: config.llama_server.clone(),
             extra_args: config.llama_args.clone(),
+            config: config.clone(),
             ctx: config.requested_num_ctx(),
             startup_timeout: Duration::from_secs(config.idle_timeout_secs),
             server: Mutex::new(None),
@@ -111,6 +114,8 @@ impl LlamaCpp {
         if let Some(n) = self.ctx {
             cmd.args(["--ctx-size", &n.to_string()]);
         }
+        let loras = lora_args(&stored.adapters, &self.config.loras_for(model))?;
+        cmd.args(&loras.args);
         cmd.args(&self.extra_args);
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         detach_from_ctrl_c(&mut cmd);
@@ -141,7 +146,11 @@ impl LlamaCpp {
             if let Some(status) = child.try_wait()? {
                 // Ollama sometimes ships a model in a GGUF layout of its own,
                 // ahead of or apart from llama.cpp.
-                let hint = if log.lock().unwrap().tail.iter().any(|l| l.contains("error loading model")) {
+                let said = |what: &str| log.lock().unwrap().tail.iter().any(|l| l.to_ascii_lowercase().contains(what));
+                let hint = if said("lora") || said("adapter") {
+                    "\nA LoRA adapter failed to load. It must be a GGUF (llama.cpp's convert_lora_to_gguf.py makes one) \
+                     made for this exact base model; give it a `model` in the `lora` config to keep it to that model."
+                } else if said("error loading model") {
                     "\nThis llama.cpp cannot read this model's file. Ollama sometimes packages models in a form only \
                      it understands; a GGUF of the same model from Hugging Face usually works, as may a newer llama.cpp."
                 } else {
@@ -171,10 +180,19 @@ impl LlamaCpp {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
+        if let Some(body) = scales_body(&loras.scales) {
+            let set = self.http.post(format!("{base}/lora-adapters")).json(&body).send().await;
+            match set {
+                Ok(r) if r.status().is_success() => {}
+                Ok(r) => bail!("llama-server would not set the LoRA strengths: {}", error_message(&r.text().await.unwrap_or_default())),
+                Err(e) => bail!("setting the LoRA strengths: {e}"),
+            }
+        }
         let n_ctx = self.props(&base).await;
         let where_ = log.lock().unwrap().offload.clone().unwrap_or_else(|| "on the CPU".into());
+        let with = if loras.names.is_empty() { String::new() } else { format!(", LoRA {}", loras.names.join(" + ")) };
         let _ = events.send(Event::Notice(format!(
-            "[llama-server ready in {}s: {model}, {where_}, {} context]",
+            "[llama-server ready in {}s: {model}{with}, {where_}, {} context]",
             started.elapsed().as_secs(),
             n_ctx.map_or("default".into(), |n| format!("{n}-token")),
         )));
@@ -224,6 +242,58 @@ fn tail(log: &SyncMutex<Log>, n: usize) -> String {
     let log = log.lock().unwrap();
     let skip = log.tail.len().saturating_sub(n);
     log.tail.iter().skip(skip).map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")
+}
+
+struct Loras {
+    args: Vec<String>,
+    /// Each adapter's strength, in the order they were given.
+    scales: Vec<f32>,
+    /// For the ready notice: `style.gguf ×0.8`.
+    names: Vec<String>,
+}
+
+/// llama-server arguments for the model's own adapters, then the configured
+/// ones. A configured file that is missing fails here, by name, rather than
+/// as a load error in llama-server's log.
+///
+/// They all go in one `--lora`, comma-separated: llama-server keeps only the
+/// last of repeated ones. Strengths are set once it is up (`set_scales`),
+/// since `--lora-scaled` splits `FILE:SCALE` at a colon and so cannot take a
+/// Windows path such as `C:\loras\style.gguf`.
+fn lora_args(own: &[PathBuf], configured: &[LoraConfig]) -> Result<Loras> {
+    let mut out = Loras { args: vec![], scales: vec![], names: vec![] };
+    let mut paths = vec![];
+    for path in own {
+        paths.push(path.display().to_string());
+        out.scales.push(1.0);
+        out.names.push("from the model".into());
+    }
+    for lora in configured {
+        let path = std::path::Path::new(&lora.path);
+        if !path.is_file() {
+            bail!("LoRA adapter not found: {} (from `lora` in the config)", lora.path);
+        }
+        paths.push(lora.path.clone());
+        out.scales.push(lora.scale);
+        let name = path.file_name().map_or(lora.path.clone(), |n| n.to_string_lossy().into_owned());
+        out.names.push(if lora.scale == 1.0 { name } else { format!("{name} ×{}", lora.scale) });
+    }
+    if let Some(bad) = paths.iter().find(|p| p.contains(',')) {
+        bail!("llama-server cannot load a LoRA adapter whose path has a comma in it: {bad}");
+    }
+    if !paths.is_empty() {
+        out.args = vec!["--lora".into(), paths.join(",")];
+    }
+    Ok(out)
+}
+
+/// The body for llama-server's `POST /lora-adapters`, or None when every
+/// adapter is at full strength, as it loads them.
+fn scales_body(scales: &[f32]) -> Option<Value> {
+    if scales.iter().all(|s| *s == 1.0) {
+        return None;
+    }
+    Some(Value::Array(scales.iter().enumerate().map(|(id, scale)| json!({ "id": id, "scale": scale })).collect()))
 }
 
 fn free_port() -> Result<u16> {
@@ -610,6 +680,31 @@ mod tests {
         assert_eq!(t.push("\nHmm"), Some("Hmm".into()));
         let mut t = ThinkTags::default();
         assert_eq!(t.push("Plain start"), Some("Plain start".into()));
+    }
+
+    #[test]
+    fn loras_load_in_one_flag_with_their_strengths_set_after() {
+        let dir = std::env::temp_dir().join(format!("shuttle-lora-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let style = dir.join("style.gguf");
+        std::fs::write(&style, b"").unwrap();
+        let style_path = style.display().to_string();
+        let own = vec![PathBuf::from("blobs/sha256-abc")];
+        let configured = vec![LoraConfig { path: style_path.clone(), scale: 0.5, model: None }];
+        let loras = lora_args(&own, &configured).unwrap();
+        assert_eq!(loras.args, ["--lora".to_string(), format!("blobs/sha256-abc,{style_path}")]);
+        assert_eq!(loras.names, ["from the model", "style.gguf ×0.5"]);
+        assert_eq!(
+            scales_body(&loras.scales),
+            Some(json!([{ "id": 0, "scale": 1.0 }, { "id": 1, "scale": 0.5 }]))
+        );
+        assert_eq!(scales_body(&[1.0]), None);
+        assert!(lora_args(&[], &[]).unwrap().args.is_empty());
+
+        let missing = vec![LoraConfig { path: dir.join("nope.gguf").display().to_string(), scale: 1.0, model: None }];
+        assert!(lora_args(&[], &missing).err().unwrap().to_string().contains("nope.gguf"));
+        assert!(lora_args(&[PathBuf::from("a,b.gguf")], &[]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

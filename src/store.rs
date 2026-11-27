@@ -27,6 +27,9 @@ pub struct Stored {
     pub info: Info,
     /// The model's default sampling parameters (`temperature`, `stop`, ...).
     pub params: serde_json::Map<String, Value>,
+    /// LoRA adapters the model was made with (`ADAPTER` in its Modelfile),
+    /// as GGUF files, applied at full strength as Ollama does.
+    pub adapters: Vec<PathBuf>,
 }
 
 /// From the config blob a manifest points to.
@@ -113,7 +116,12 @@ pub fn resolve(name: &str) -> Result<Stored> {
         if !path.is_file() {
             bail!("no such file: {name}");
         }
-        return Ok(Stored { gguf: path.to_path_buf(), info: Info::default(), params: Default::default() });
+        return Ok(Stored {
+            gguf: path.to_path_buf(),
+            info: Info::default(),
+            params: Default::default(),
+            adapters: vec![],
+        });
     }
     let path = manifest_path(name);
     let raw = std::fs::read_to_string(&path)
@@ -128,6 +136,12 @@ pub fn resolve(name: &str) -> Result<Stored> {
         gguf: blob(&model.digest),
         info: read(&manifest.config).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         params: layer("params").and_then(read).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        adapters: manifest
+            .layers
+            .iter()
+            .filter(|l| l.media_type == "application/vnd.ollama.image.adapter")
+            .map(|l| blob(&l.digest))
+            .collect(),
     })
 }
 

@@ -199,6 +199,11 @@ impl Shell {
         if config.backend != c.backend
             || config.host != c.host
             || config.idle_timeout_secs != c.idle_timeout_secs
+            // How llama-server is started; a new backend stops the running
+            // one, and the next request starts it with these.
+            || config.llama_server != c.llama_server
+            || config.llama_args != c.llama_args
+            || config.lora != c.lora
         {
             self.agent.client = backend::make(&config)?;
         }
