@@ -1150,47 +1150,51 @@ impl App {
         ui.separator();
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.add_enabled_ui(idle, |ui| {
-                egui::Grid::new("settings").num_columns(3).spacing([8.0, 6.0]).striped(true).show(ui, |ui| {
-                    // These two have sections of their own above.
-                    let own_section = |key: &str| key == "system_prompt" || key == "tts.voice";
-                    for setting in self.state.snapshot.settings.iter().filter(|s| !own_section(&s.key)) {
-                        let key = setting.key.as_str();
-                        let label = RichText::new(key).monospace();
-                        ui.label(if setting.overridden { label.strong().color(USER_COLOR) } else { label.weak() });
-                        match &setting.value {
-                            serde_json::Value::Bool(on) => {
-                                let mut on = *on;
-                                if ui.checkbox(&mut on, "").changed() {
-                                    commands.push(format!("set {key} {on}"));
-                                }
-                            }
-                            value => {
-                                let text = self.state.edits.entry(key.to_string()).or_insert_with(|| show_value(value));
-                                let response = ui.add(egui::TextEdit::singleline(text).desired_width(150.0).hint_text("default"));
-                                if response.has_focus() {
-                                    focused = Some(key.to_string());
-                                }
-                                if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                    let raw = text.trim();
-                                    commands.push(format!("set {key} {}", if raw.is_empty() { "null" } else { raw }));
-                                }
-                            }
-                        }
-                        if setting.overridden {
-                            if ui.small_button("reset").on_hover_text("Back to the config value").clicked() {
-                                commands.push(format!("unset {key}"));
+                // One setting per block: the name (and reset) on a line of its
+                // own, then the value across the full width, so long names
+                // never squeeze the value out of sight. Switches stay on one line.
+                // These two have sections of their own above.
+                let own_section = |key: &str| key == "system_prompt" || key == "tts.voice";
+                for setting in self.state.snapshot.settings.iter().filter(|s| !own_section(&s.key)) {
+                    let key = setting.key.as_str();
+                    let label = RichText::new(key).monospace();
+                    let label = if setting.overridden { label.strong().color(USER_COLOR) } else { label.weak() };
+                    ui.horizontal(|ui| {
+                        if let serde_json::Value::Bool(on) = &setting.value {
+                            let mut on = *on;
+                            if ui.checkbox(&mut on, label).changed() {
+                                commands.push(format!("set {key} {on}"));
                             }
                         } else {
-                            ui.label("");
+                            ui.label(label);
                         }
-                        ui.end_row();
+                        if setting.overridden {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("reset").on_hover_text("Back to the config value").clicked() {
+                                    commands.push(format!("unset {key}"));
+                                }
+                            });
+                        }
+                    });
+                    if !setting.value.is_boolean() {
+                        let text = self.state.edits.entry(key.to_string()).or_insert_with(|| show_value(&setting.value));
+                        let response = ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY).hint_text("default"));
+                        if response.has_focus() {
+                            focused = Some(key.to_string());
+                        }
+                        if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            let raw = text.trim();
+                            commands.push(format!("set {key} {}", if raw.is_empty() { "null" } else { raw }));
+                        }
                     }
-                });
-                ui.add_space(8.0);
+                    ui.add_space(6.0);
+                }
+                ui.add_space(4.0);
                 ui.label(RichText::new("Add a setting, e.g. options.temperature").small().weak());
+                ui.add(egui::TextEdit::singleline(&mut self.state.custom_key).hint_text("key").desired_width(f32::INFINITY));
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.state.custom_key).hint_text("key").desired_width(150.0));
-                    ui.add(egui::TextEdit::singleline(&mut self.state.custom_value).hint_text("value").desired_width(80.0));
+                    let width = (ui.available_width() - 48.0).max(60.0);
+                    ui.add(egui::TextEdit::singleline(&mut self.state.custom_value).hint_text("value").desired_width(width));
                     let key = self.state.custom_key.trim().to_string();
                     let value = self.state.custom_value.trim().to_string();
                     if ui.add_enabled(!key.is_empty() && !value.is_empty(), egui::Button::new("Set")).clicked() {
