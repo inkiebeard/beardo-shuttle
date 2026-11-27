@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use crate::backend::Backend;
 use crate::events::{Event, Events};
+use crate::repeat::LoopGuard;
 use async_trait::async_trait;
 use std::time::Duration;
 
@@ -417,6 +418,8 @@ impl Backend for Client {
         let mut assembled = Message::new(Role::Assistant, "");
         let mut buf = Vec::new();
         let mut stream = resp.bytes_stream();
+        let (mut thinking_guard, mut reply_guard) = Default::default();
+        let mut looped = false;
 
         'stream: while let Some(chunk) = stream.next().await {
             buf.extend_from_slice(&chunk.map_err(|e| self.explain(e))?);
@@ -432,21 +435,29 @@ impl Backend for Client {
                 }
                 if let Some(msg) = parsed.message {
                     if let Some(t) = msg.thinking.filter(|t| !t.is_empty()) {
-                        assembled.thinking.get_or_insert_with(String::new).push_str(&t);
+                        let thinking = assembled.thinking.get_or_insert_with(String::new);
+                        thinking.push_str(&t);
                         let _ = events.send(Event::Thinking(t));
+                        looped |= LoopGuard::trip(&mut thinking_guard, thinking);
                     }
                     if !msg.content.is_empty() {
                         assembled.content.push_str(&msg.content);
                         let _ = events.send(Event::Token(msg.content));
+                        looped |= LoopGuard::trip(&mut reply_guard, &mut assembled.content);
                     }
                     assembled.tool_calls.extend(msg.tool_calls);
                 }
-                if parsed.done {
+                // Returning drops the response, which closes the connection
+                // and stops Ollama generating.
+                if parsed.done || looped {
                     break 'stream;
                 }
             }
         }
         let _ = events.send(Event::ResponseEnd);
+        if looped {
+            let _ = events.send(Event::Notice(crate::repeat::NOTICE.into()));
+        }
         Ok(assembled)
     }
 }

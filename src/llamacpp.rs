@@ -10,6 +10,7 @@
 use crate::backend::Backend;
 use crate::config::Config;
 use crate::events::{Event, Events};
+use crate::repeat::LoopGuard;
 use crate::ollama::{ChatOptions, FunctionCall, Message, ModelCard, ModelDetails, Role, RunningModel, ToolCall};
 use crate::{gguf, store};
 use anyhow::{anyhow, bail, Context, Result};
@@ -511,6 +512,8 @@ impl Backend for LlamaCpp {
         let mut think = ThinkTags::default();
         let mut stream = resp.bytes_stream();
         let mut buf = String::new();
+        let (mut thinking_guard, mut reply_guard) = Default::default();
+        let mut looped = false;
         'read: while let Some(chunk) = stream.next().await {
             buf.push_str(&String::from_utf8_lossy(&chunk.context("reading from llama-server")?));
             while let Some(end) = buf.find('\n') {
@@ -535,13 +538,21 @@ impl Backend for LlamaCpp {
                 let Some(delta) = v.pointer("/choices/0/delta") else { continue };
                 if let Some(t) = delta.get("reasoning_content").and_then(Value::as_str) {
                     if let Some(t) = think.push(t) {
-                        assembled.thinking.get_or_insert_with(String::new).push_str(&t);
+                        let thinking = assembled.thinking.get_or_insert_with(String::new);
+                        thinking.push_str(&t);
                         let _ = events.send(Event::Thinking(t));
+                        looped |= LoopGuard::trip(&mut thinking_guard, thinking);
                     }
                 }
                 if let Some(t) = delta.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
                     assembled.content.push_str(t);
                     let _ = events.send(Event::Token(t.to_string()));
+                    looped |= LoopGuard::trip(&mut reply_guard, &mut assembled.content);
+                }
+                // Returning drops the response, which closes the connection
+                // and stops llama-server generating.
+                if looped {
+                    break 'read;
                 }
                 for call in delta.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
                     let index = call.get("index").and_then(Value::as_u64).map_or(calls.len(), |i| i as usize);
@@ -563,6 +574,9 @@ impl Backend for LlamaCpp {
             assembled.tool_calls.push(ToolCall { function: FunctionCall { name, arguments } });
         }
         let _ = events.send(Event::ResponseEnd);
+        if looped {
+            let _ = events.send(Event::Notice(crate::repeat::NOTICE.into()));
+        }
         Ok(assembled)
     }
 }

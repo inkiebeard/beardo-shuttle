@@ -9,6 +9,7 @@ mod interrupt;
 mod llamacpp;
 mod markdown;
 mod ollama;
+mod repeat;
 mod session;
 mod shell;
 mod store;
