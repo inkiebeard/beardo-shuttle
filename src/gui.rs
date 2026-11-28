@@ -495,6 +495,8 @@ struct State {
     /// The voices found beside Piper, or why Piper wasn't found. None until
     /// the settings panel first needs them.
     voice_list: Option<Result<Vec<crate::tts::Voice>, String>>,
+    /// The title last given to the window, so it is set only on a change.
+    window_title: String,
 }
 
 struct App {
@@ -816,8 +818,13 @@ impl eframe::App for App {
                 let _ = self.cancel.send(());
             }
         }
+        // Each Title command is a call into the windowing system; the frame
+        // loop runs at 20 fps during a turn.
         let title = format!("shuttle · {}", self.state.snapshot.session);
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title));
+        if title != self.state.window_title {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.state.window_title = title;
+        }
         egui::Panel::top("status").show(ui, |ui| self.status_bar(ui));
         // The input starts three lines tall and can be dragged between two
         // and sixteen; the text box fills it and scrolls when text is longer.
