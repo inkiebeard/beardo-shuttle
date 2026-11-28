@@ -10,10 +10,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+const USER_AGENT: &str = concat!("beardo-shuttle/", env!("CARGO_PKG_VERSION"), " (+terminal assistant)");
+
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
-        .user_agent("beardo-shuttle/0.1 (+terminal assistant)")
+        .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .expect("reqwest client")
@@ -121,7 +123,7 @@ impl FetchUrl {
         let allow_private = policy.allow_private_hosts;
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
-            .user_agent("beardo-shuttle/0.1 (+terminal assistant)")
+            .user_agent(USER_AGENT)
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
