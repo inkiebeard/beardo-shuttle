@@ -156,12 +156,16 @@ impl Tool for ReadFile {
 
         // Stream the file so reading ten lines out of a huge log costs ten
         // lines of memory rather than the whole file.
-        let mut lines = tokio::io::BufReader::new(file).lines();
+        let mut reader = tokio::io::BufReader::new(file);
+        let mut line = Vec::new();
         let mut body = String::new();
         let mut seen = 0usize;
         let mut kept = 0usize;
         let mut clipped = false;
-        while let Some(line) = lines.next_line().await? {
+        loop {
+            // Lines before the range are only counted, never kept.
+            let keep = if seen + 1 < start { 0 } else { MAX_LINE };
+            let Some(len) = next_line_capped(&mut reader, keep, &mut line).await? else { break };
             seen += 1;
             if seen < start {
                 continue;
@@ -169,13 +173,7 @@ impl Tool for ReadFile {
             if seen > end {
                 break;
             }
-            // Clip each line too: one minified or log line can be megabytes.
-            let text = if line.len() > MAX_LINE {
-                let cut = line.floor_char_boundary(MAX_LINE);
-                format!("{}…[line truncated, {} bytes]", &line[..cut], line.len())
-            } else {
-                line
-            };
+            let text = line_text(&line, len).with_context(|| format!("{} is not UTF-8 text", path.display()))?;
             let entry = format!("{seen:>5} | {text}\n");
             if kept > 0 && body.len() + entry.len() > MAX_OUTPUT {
                 clipped = true;
@@ -191,6 +189,59 @@ impl Tool for ReadFile {
         let footer = if clipped { "\n...[truncated; request a narrower line range]" } else { "" };
         Ok(format!("{header}\n{body}{footer}"))
     }
+}
+
+/// Read the next line into `buf`, keeping at most `keep` bytes of it but
+/// reading on to its end, so one minified or log line megabytes long costs
+/// `keep` bytes of memory. Returns the line's full length without its line
+/// ending, or None at the end of the file.
+async fn next_line_capped(
+    r: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    keep: usize,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<usize>> {
+    buf.clear();
+    let (mut len, mut any) = (0usize, false);
+    loop {
+        let chunk = r.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        any = true;
+        let newline = chunk.iter().position(|b| *b == b'\n');
+        let part = &chunk[..newline.unwrap_or(chunk.len())];
+        let room = keep.saturating_sub(buf.len()).min(part.len());
+        buf.extend_from_slice(&part[..room]);
+        len += part.len();
+        let used = newline.map_or(chunk.len(), |i| i + 1);
+        r.consume(used);
+        if newline.is_some() {
+            break;
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    // A CRLF line: the CR is part of the ending, as `lines()` has it.
+    if len <= buf.len() && buf.last() == Some(&b'\r') {
+        buf.pop();
+        len -= 1;
+    }
+    Ok(Some(len))
+}
+
+/// A kept line as text, with a note when only the start of it was kept.
+/// Fails on bytes that aren't UTF-8, other than a character cut in two
+/// where the line was clipped.
+fn line_text(kept: &[u8], len: usize) -> Result<String> {
+    let text = match std::str::from_utf8(kept) {
+        Ok(t) => t,
+        Err(e) if len > kept.len() && e.error_len().is_none() => {
+            std::str::from_utf8(&kept[..e.valid_up_to()]).expect("valid up to here")
+        }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(if len > kept.len() { format!("{text}…[line truncated, {len} bytes]") } else { text.to_string() })
 }
 
 pub struct ListDir { pub root: PathBuf }
@@ -536,6 +587,58 @@ mod tests {
         let text = "one\r\ntwo\r\nthree\r\n";
         let (new, _) = apply_edit(text, &edit("one\ntwo", "1\n2\n2b", false)).unwrap();
         assert_eq!(new, "1\r\n2\r\n2b\r\nthree\r\n");
+    }
+
+    /// Every line `next_line_capped` finds, read through a buffer of
+    /// `cap` bytes so lines and line endings straddle reads.
+    async fn lines_of(input: &[u8], cap: usize, keep: usize) -> Vec<(String, usize)> {
+        let mut r = tokio::io::BufReader::with_capacity(cap, input);
+        let (mut buf, mut out) = (Vec::new(), vec![]);
+        while let Some(len) = next_line_capped(&mut r, keep, &mut buf).await.unwrap() {
+            out.push((String::from_utf8_lossy(&buf).into_owned(), len));
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn lines_split_like_lines_does_but_keep_only_the_start_of_long_ones() {
+        let l = |s: &str, n| (s.to_string(), n);
+        for cap in [1, 3, 8192] {
+            assert_eq!(lines_of(b"a\r\nbb\n\nccc", cap, 100).await, vec![l("a", 1), l("bb", 2), l("", 0), l("ccc", 3)]);
+            assert_eq!(lines_of(b"one\n", cap, 100).await, vec![l("one", 3)]);
+            assert_eq!(lines_of(b"", cap, 100).await, vec![]);
+            assert_eq!(lines_of(b"abcdefgh\nxy\n", cap, 4).await, vec![l("abcd", 8), l("xy", 2)]);
+        }
+    }
+
+    #[test]
+    fn clipped_lines_say_so_and_never_split_a_character() {
+        assert_eq!(line_text(b"plain", 5).unwrap(), "plain");
+        assert_eq!(line_text(b"abcd", 9).unwrap(), "abcd…[line truncated, 9 bytes]");
+        // `é` is two bytes; the clip took only the first.
+        assert_eq!(line_text(&"abé".as_bytes()[..3], 9).unwrap(), "ab…[line truncated, 9 bytes]");
+        assert!(line_text(b"bad \xff byte", 10).is_err());
+        assert!(line_text(&"abé".as_bytes()[..3], 3).is_err());
+    }
+
+    #[tokio::test]
+    async fn read_file_clips_a_huge_single_line() {
+        let dir = std::env::temp_dir().join(format!("shuttle-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = "x".repeat(8 * 1024 * 1024);
+        std::fs::write(dir.join("big.min.js"), format!("first\r\n{line}\nlast")).unwrap();
+        std::fs::write(dir.join("blob.bin"), b"\xff\xfe\x00junk").unwrap();
+        let read = ReadFile { root: dir.clone() };
+        let all = read.call(json!({ "path": "big.min.js" })).await.unwrap();
+        let range = read.call(json!({ "path": "big.min.js", "start_line": 3 })).await.unwrap();
+        let binary = read.call(json!({ "path": "blob.bin" })).await.unwrap_err().to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(all.contains("    1 | first\n"), "{}", &all[..200]);
+        assert!(all.contains(&format!("…[line truncated, {} bytes]", line.len())));
+        assert!(all.len() < 3 * MAX_LINE, "{}", all.len());
+        assert!(all.ends_with("    3 | last\n"));
+        assert!(range.ends_with("(lines 3-3)\n    3 | last\n"), "{range}");
+        assert!(binary.contains("not UTF-8"), "{binary}");
     }
 
     #[test]
