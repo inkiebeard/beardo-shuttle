@@ -49,15 +49,20 @@ fn find_loop(text: &str) -> Option<usize> {
         start -= 1;
     }
     let probe = &text[start..];
-    let floor = text.len().saturating_sub(WINDOW);
+    let mut floor = text.len().saturating_sub(WINDOW);
+    while !text.is_char_boundary(floor) {
+        floor += 1;
+    }
     // Newest first; each search stops where the last copy began, so copies
-    // never overlap and a short repeated run cannot count many times.
+    // never overlap and a short repeated run cannot count many times. Only
+    // the window is searched: this runs every few tokens, and scanning the
+    // whole text each time made long replies quadratic.
     let mut copies = vec![start];
     while copies.len() < REPEATS {
         let end = *copies.last().unwrap();
-        match text[..end].rfind(probe) {
-            Some(at) if at >= floor => copies.push(at),
-            _ => return None,
+        match text[floor..end].rfind(probe) {
+            Some(at) => copies.push(floor + at),
+            None => return None,
         }
     }
     Some(copies[REPEATS - 2])
@@ -115,5 +120,28 @@ mod tests {
     fn multibyte_text_does_not_panic() {
         let (_, tripped) = feed(&"思考中，再想一想。— ".repeat(300));
         assert!(tripped);
+    }
+
+    /// Text that never repeats a 200-byte run: counting upwards.
+    fn filler(bytes: usize) -> String {
+        let mut s = String::new();
+        let mut n = 0u64;
+        while s.len() < bytes {
+            s.push_str(&format!("{n} é "));
+            n += 1;
+        }
+        s
+    }
+
+    #[test]
+    fn copies_older_than_the_window_do_not_count() {
+        let copy = &BLOCK[..PROBE];
+        let mut text = format!("{copy}{copy}{copy}");
+        text.push_str(&filler(WINDOW));
+        text.push_str(copy);
+        assert_eq!(find_loop(&text), None);
+        // The same copies inside the window do.
+        let near = format!("{}{copy}{copy}{copy}{copy}", filler(WINDOW));
+        assert!(find_loop(&near).is_some());
     }
 }
