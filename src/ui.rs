@@ -21,7 +21,7 @@ pub struct Spinner {
 
 impl Spinner {
     pub fn start(label: &str) -> Self {
-        let state = Arc::new(Mutex::new((label.to_string(), false)));
+        let state = Arc::new(Mutex::new((visible(label).into_owned(), false)));
         if !std::io::stderr().is_terminal() {
             return Self { handle: None, state };
         }
@@ -55,7 +55,7 @@ impl Spinner {
     }
 
     pub fn set_label(&self, label: &str) {
-        self.state.lock().unwrap().0 = label.to_string();
+        self.state.lock().unwrap().0 = visible(label).into_owned();
     }
 
     pub fn stop(mut self) {
@@ -293,7 +293,7 @@ impl TerminalView {
                         print!("\n{GRAY}\u{1f4ad} ");
                         self.in_thinking = true;
                     }
-                    print!("{t}");
+                    print!("{}", visible(&t));
                 } else if let Some(sp) = &self.spinner {
                     sp.set_label("thinking");
                 }
@@ -306,6 +306,7 @@ impl TerminalView {
                     println!();
                     self.markdown = config.markdown.then(|| markdown_renderer(config.wrap_width)).flatten();
                 }
+                let t = visible(&t);
                 match self.markdown.as_mut() {
                     Some(md) => print!("{}", md.push(&t)),
                     None => print!("{t}"),
@@ -472,8 +473,33 @@ pub const TOOL: &str = "\x1b[33m";          // yellow tool calls
 pub const QUEUED: &str = "\x1b[35m";        // magenta queued lines
 pub const ERR: &str = "\x1b[31m";           // red
 
+/// `s` made safe to print: control characters other than newline and tab,
+/// and the Unicode marks that reorder text, are written out as `\x1b`,
+/// `\r`, `\u{202e}` and so on. Text from the model, a file or a web page
+/// could otherwise move the cursor, rewrite lines already on screen (and
+/// so disguise a command awaiting approval) or send the terminal commands.
+pub fn visible(s: &str) -> std::borrow::Cow<'_, str> {
+    let hidden = |c: char| {
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if !s.chars().any(hidden) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\r' => out.push_str("\\r"),
+            c if hidden(c) && (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if hidden(c) => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 pub fn paint(color: &str, s: &str) -> String {
-    format!("{color}{s}{RESET}")
+    format!("{color}{}{RESET}", visible(s))
 }
 
 pub fn dim(s: &str) -> String {
@@ -489,6 +515,16 @@ pub fn prompt_prefix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_writes_out_what_would_steer_the_terminal() {
+        assert!(matches!(visible("plain\ttext\nok ünïcode"), std::borrow::Cow::Borrowed(_)));
+        // A command that would redraw itself as something harmless.
+        assert_eq!(visible("rm -rf ~\r\x1b[2Kecho hi"), r"rm -rf ~\r\x1b[2Kecho hi");
+        assert_eq!(visible("\u{9b}31m \u{7f}"), r"\x9b31m \x7f");
+        assert_eq!(visible("a\u{202e}b\u{2066}c"), r"a\u{202e}b\u{2066}c");
+        assert_eq!(paint(TOOL, "\x1b]52;c;eA==\x07"), format!(r"{TOOL}\x1b]52;c;eA==\x07{RESET}"));
+    }
 
     #[test]
     fn arrow_keys_move_cursor_and_insert_at_cursor() {

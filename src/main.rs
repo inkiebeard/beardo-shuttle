@@ -25,6 +25,7 @@ use events::Event;
 use session::Session;
 use shell::{Outcome, Shell, Tone};
 use std::collections::VecDeque;
+use std::io::IsTerminal;
 use tokio::sync::{mpsc, oneshot};
 use tools::Registry;
 #[derive(Parser)]
@@ -208,7 +209,13 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
             }
             let registry = shell::build_registry(config)?;
             let tool = registry.get(&name).ok_or_else(|| anyhow::anyhow!("unknown tool `{name}`"))?;
-            println!("{}", tool.call(args).await?);
+            let out = tool.call(args).await?;
+            // Piped output is left exactly as the tool gave it.
+            if std::io::stdout().is_terminal() {
+                println!("{}", ui::visible(&out));
+            } else {
+                println!("{out}");
+            }
         }
         Cmd::Pull { name } => {
             let client = backend::make(config)?;
@@ -314,7 +321,7 @@ async fn cancellable<T>(fut: impl std::future::Future<Output = T>) -> Option<T> 
 fn print_lines(lines: &[(Tone, String)]) {
     for (tone, text) in lines {
         match tone {
-            Tone::Normal => println!("{text}"),
+            Tone::Normal => println!("{}", ui::visible(text)),
             Tone::Dim => println!("{}", ui::dim(text)),
             Tone::Accent => println!("{}", ui::paint(ui::PROMPT, text)),
             Tone::Error => println!("{}", ui::paint(ui::ERR, text)),
@@ -487,7 +494,7 @@ impl Repl {
                 print_lines(&notes);
                 if retry {
                     // Shown as if typed again, then sent.
-                    println!("{}{prompt}{}", ui::prompt_prefix(), ui::RESET);
+                    println!("{}{}{}", ui::prompt_prefix(), ui::visible(&prompt), ui::RESET);
                     return self.run_turn(&prompt).await;
                 }
                 // The terminal can't put it back in the input line, so show
