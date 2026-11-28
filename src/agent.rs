@@ -16,11 +16,39 @@ pub struct Agent {
     /// The model last reported as having no tool support, so the notice is
     /// shown once rather than every turn.
     no_tools_noted: std::sync::Mutex<Option<String>>,
+    /// Whether the model takes tools, as last found out: (model, answer).
+    /// Asking costs an Ollama request or a read of the GGUF's header, and
+    /// the answer doesn't change between turns.
+    takes_tools: std::sync::Mutex<Option<(String, bool)>>,
 }
 
 impl Agent {
     pub fn new(client: Box<dyn Backend>, registry: Registry, config: Config, events: Events) -> Self {
-        Self { client, registry, config, events, no_tools_noted: Default::default() }
+        Self { client, registry, config, events, no_tools_noted: Default::default(), takes_tools: Default::default() }
+    }
+
+    /// Switch to another backend, forgetting what the old one said.
+    pub fn set_client(&mut self, client: Box<dyn Backend>) {
+        self.client = client;
+        self.forget_models();
+    }
+
+    /// Ask the backend afresh next turn, as after a pull that may have
+    /// replaced a model under the same name.
+    pub fn forget_models(&self) {
+        *self.takes_tools.lock().unwrap() = None;
+    }
+
+    /// Whether `model` takes tools; None when the backend can't say.
+    async fn supports_tools(&self, model: &str) -> Option<bool> {
+        if let Some((m, yes)) = self.takes_tools.lock().unwrap().as_ref() {
+            if m == model {
+                return Some(*yes);
+            }
+        }
+        let yes = self.client.show(model).await.ok()?.supports_tools();
+        *self.takes_tools.lock().unwrap() = Some((model.to_string(), yes));
+        Some(yes)
     }
 
     /// Tool definitions to send: none for a model that cannot take them, which
@@ -31,8 +59,8 @@ impl Agent {
             return defs;
         }
         let model = &self.config.model;
-        match self.client.show(model).await {
-            Ok(card) if !card.supports_tools() => {
+        match self.supports_tools(model).await {
+            Some(false) => {
                 let mut noted = self.no_tools_noted.lock().unwrap();
                 if noted.as_deref() != Some(model) {
                     *noted = Some(model.clone());
@@ -156,5 +184,58 @@ impl Agent {
 
     fn notice(&self, text: &str) {
         let _ = self.events.send(Event::Notice(text.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ollama::{ModelCard, ModelDetails, RunningModel};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A backend whose only model, `tooled`, takes tools; counts `show`s.
+    struct Counting(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Backend for Counting {
+        async fn list_models(&self) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn show(&self, model: &str) -> Result<ModelCard> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let capabilities = if model == "tooled" { vec!["tools".to_string()] } else { vec![] };
+            Ok(ModelCard { name: model.into(), capabilities, details: ModelDetails::default(), model_info: Default::default(), parameters: String::new() })
+        }
+        async fn running(&self) -> Result<Vec<RunningModel>> {
+            Ok(vec![])
+        }
+        async fn chat_stream(&self, _: &str, _: &[Message], _: &[serde_json::Value], _: ChatOptions, _: &Events) -> Result<Message> {
+            bail!("not used")
+        }
+        async fn pull(&self, _: &str, _: &Events) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn asks_whether_a_model_takes_tools_once_per_model_and_backend() {
+        let shows = Arc::new(AtomicUsize::new(0));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut agent = Agent::new(Box::new(Counting(shows.clone())), Registry { tools: vec![] }, Config::default(), tx);
+        for _ in 0..3 {
+            assert_eq!(agent.supports_tools("tooled").await, Some(true));
+        }
+        assert_eq!(shows.load(Ordering::SeqCst), 1);
+        assert_eq!(agent.supports_tools("plain").await, Some(false));
+        assert_eq!(agent.supports_tools("plain").await, Some(false));
+        assert_eq!(shows.load(Ordering::SeqCst), 2);
+        agent.forget_models();
+        agent.supports_tools("plain").await;
+        assert_eq!(shows.load(Ordering::SeqCst), 3);
+        agent.set_client(Box::new(Counting(shows.clone())));
+        agent.supports_tools("plain").await;
+        assert_eq!(shows.load(Ordering::SeqCst), 4);
     }
 }

@@ -205,7 +205,7 @@ impl Shell {
             || config.llama_args != c.llama_args
             || config.lora != c.lora
         {
-            self.agent.client = backend::make(&config)?;
+            self.agent.set_client(backend::make(&config)?);
         }
         self.agent.config = config;
         Ok(problems)
@@ -471,6 +471,7 @@ impl Shell {
 /// reading the agent's config and events.
 pub async fn pull(agent: &Agent, name: &str) -> Result<Lines> {
     agent.client.pull(name, &agent.events).await?;
+    agent.forget_models();
     Ok(vec![(Tone::Normal, format!("pulled {name}")), (Tone::Dim, format!("switch to it with /model {name}"))])
 }
 
