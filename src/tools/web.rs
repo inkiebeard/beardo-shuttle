@@ -54,7 +54,22 @@ fn is_private_ip(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => is_private_ip(IpAddr::V4(v4)),
             None => {
-                let first = v6.segments()[0];
+                let s = v6.segments();
+                let first = s[0];
+                // Forms that carry an IPv4 address inside: NAT64
+                // (64:ff9b::/96 and the local-use 64:ff9b:1::/48) at the
+                // end, 6to4 (2002::/16) right after the prefix. A gateway
+                // would pass them on to that address.
+                let embedded = if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] || s[..3] == [0x64, 0xff9b, 1] {
+                    Some(std::net::Ipv4Addr::from(((s[6] as u32) << 16) | s[7] as u32))
+                } else if first == 0x2002 {
+                    Some(std::net::Ipv4Addr::from(((s[1] as u32) << 16) | s[2] as u32))
+                } else {
+                    None
+                };
+                if let Some(v4) = embedded {
+                    return is_private_ip(IpAddr::V4(v4));
+                }
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || v6.is_multicast()
@@ -117,7 +132,10 @@ impl FetchUrl {
                 }
             }));
         if !allow_private {
-            builder = builder.dns_resolver(Arc::new(PublicOnly));
+            // Through a proxy (HTTP_PROXY and friends, which reqwest reads
+            // by default) the proxy resolves the name, never PublicOnly, so
+            // a public name pointing at 127.0.0.1 would get through.
+            builder = builder.dns_resolver(Arc::new(PublicOnly)).no_proxy();
         }
         Self { http: builder.build().expect("reqwest client"), policy }
     }
@@ -497,10 +515,12 @@ mod tests {
     #[test]
     fn private_addresses_are_recognised() {
         for ip in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "0.0.0.0",
-                   "100.64.0.1", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "::"] {
+                   "100.64.0.1", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "::",
+                   "64:ff9b::a9fe:a9fe", "64:ff9b::127.0.0.1", "64:ff9b:1::a00:1", "2002:7f00:1::", "2002:c0a8:101::1"] {
             assert!(is_private_ip(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "100.128.0.1", "2606:4700::1111"] {
+        for ip in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "100.128.0.1", "2606:4700::1111",
+                   "64:ff9b::808:808", "2002:808:808::1"] {
             assert!(!is_private_ip(ip.parse().unwrap()), "{ip}");
         }
     }

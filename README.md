@@ -320,9 +320,12 @@ things by their contents, so reads that could carry data out are put to you:
   A search through a directory skips such files rather than asking.
 - **`fetch_url` can't reach private addresses.** Loopback, private ranges,
   link-local (cloud metadata at 169.254.169.254), carrier-grade NAT and IPv6
-  equivalents are refused, including through redirects and through public
-  names that resolve to one. Set `web.allow_private_hosts = true` to allow
-  them; such a fetch still asks every time.
+  equivalents (NAT64 and 6to4 addresses wrapping one included) are refused,
+  including through redirects and through public names that resolve to one.
+  To keep that check in the path, `fetch_url` ignores `HTTP_PROXY` /
+  `HTTPS_PROXY`, since a proxy would resolve names itself. Set
+  `web.allow_private_hosts = true` to allow private addresses (and proxies);
+  such a fetch still asks every time.
 - **`fetch_url` asks before a URL that can send data out**: one with a query
   string or credentials. `web.fetch_confirm` is `"queries"` (default),
   `"always"` or `"never"`. Data can also be hidden in a URL's path, which only
