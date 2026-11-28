@@ -273,9 +273,9 @@ answer; when that happens the shuttle retries once with thinking disabled.
 
 | tool           | does                                                     | confirm? |
 |----------------|----------------------------------------------------------|----------|
-| `read_file`    | read a file or a line range, line-numbered               | outside the working dir |
+| `read_file`    | read a file or a line range, line-numbered               | outside the working dir, secrets files |
 | `list_dir`     | list a directory tree (skips hidden/target/node_modules) | outside the working dir |
-| `search_files` | regex search across files, `path:line: text`             | outside the working dir |
+| `search_files` | regex search across files, `path:line: text`             | outside the working dir, secrets files |
 | `write_file`   | write or append a file; shows a diff                     | yes      |
 | `edit_file`    | replace exact text in a file; shows a diff               | yes      |
 | `run_command`  | `sh -c` (`cmd /C` on Windows) in the working dir, with timeout | yes |
@@ -312,6 +312,12 @@ things by their contents, so reads that could carry data out are put to you:
 - **Outside the working directory.** `read_file`, `list_dir` and `search_files`
   ask before touching a path that really lies outside it, after resolving `..`
   and symlinks, and say where it points. Writes always ask.
+- **Files that hold secrets, anywhere.** `read_file` and `search_files` also
+  ask before a file named like one: `.env` and `.env.*` (but not
+  `.env.example` and other templates), private keys and certificates (`.pem`,
+  `.key`, `.p12`, `.pfx`, `id_rsa`, `id_ed25519`, ...), and credential stores
+  (`.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `credentials.json`).
+  A search through a directory skips such files rather than asking.
 - **`fetch_url` can't reach private addresses.** Loopback, private ranges,
   link-local (cloud metadata at 169.254.169.254), carrier-grade NAT and IPv6
   equivalents are refused, including through redirects and through public
@@ -323,8 +329,7 @@ things by their contents, so reads that could carry data out are put to you:
   `"always"` covers.
 
 `-y` / `auto_approve` skips these prompts along with the others; the blocks on
-private addresses stay. Sensitive files *inside* the working directory (a
-`.env`, say) are still readable without asking.
+private addresses stay.
 
 `web_search` uses DuckDuckGo's no-JavaScript results page by default, which
 needs no key but is not an official API: it can change or rate-limit, and the

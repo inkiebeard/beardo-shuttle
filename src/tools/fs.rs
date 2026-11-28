@@ -71,9 +71,39 @@ fn path_arg(args: &Value) -> &str {
     args.get("path").and_then(Value::as_str).unwrap_or(".")
 }
 
-/// Reads are free inside the working directory but ask outside it: prompt
-/// injection in a file or web page could otherwise send the model after
-/// `~/.ssh` or `.env` files elsewhere and carry them out through another tool.
+/// Whether a file's name says it holds secrets: environment files, private
+/// keys and certificates, credential stores. Templates such as
+/// `.env.example` are meant to be read and don't count.
+fn holds_secrets(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let name = name.to_ascii_lowercase();
+    if let Some(rest) = name.strip_prefix(".env") {
+        return rest.is_empty()
+            || (rest.starts_with('.') && !matches!(rest, ".example" | ".sample" | ".template" | ".dist"));
+    }
+    let ext = Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("");
+    matches!(ext, "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx" | "ppk")
+        || matches!(
+            name.as_str(),
+            "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519" | ".netrc" | "_netrc" | ".npmrc" | ".pypirc"
+                | ".git-credentials" | "credentials" | "credentials.json" | ".htpasswd"
+        )
+}
+
+/// Why reading `path` should be put to the user first, if it should.
+/// Reads are free inside the working directory but ask outside it, and for
+/// files that hold secrets: prompt injection in a file or web page could
+/// otherwise send the model after `~/.ssh` or a project's `.env` and carry
+/// it out through another tool.
+fn read_warning(root: &Path, p: &str) -> Option<String> {
+    if let Some(outside) = outside_root(root, p) {
+        return Some(format!("⚠ outside the working directory: {}", outside.display()));
+    }
+    let target = real_path(&resolve(root, p));
+    holds_secrets(&target).then(|| format!("⚠ may hold secrets: {}", target.display()))
+}
+
+/// Listing only shows names, so it asks outside the working directory alone.
 fn outside_warning(root: &Path, args: &Value) -> Option<String> {
     outside_root(root, path_arg(args))
         .map(|p| format!("⚠ outside the working directory: {}", p.display()))
@@ -110,8 +140,8 @@ impl Tool for ReadFile {
             "required": ["path"]
         })
     }
-    fn needs_confirmation(&self, args: &Value) -> bool { outside_root(&self.root, path_arg(args)).is_some() }
-    fn preview(&self, args: &Value) -> Option<String> { outside_warning(&self.root, args) }
+    fn needs_confirmation(&self, args: &Value) -> bool { read_warning(&self.root, path_arg(args)).is_some() }
+    fn preview(&self, args: &Value) -> Option<String> { read_warning(&self.root, path_arg(args)) }
     async fn call(&self, args: Value) -> Result<String> {
         let a: ReadArgs = parse(args)?;
         let path = resolve(&self.root, &a.path);
@@ -265,8 +295,8 @@ impl Tool for SearchFiles {
             "required": ["pattern"]
         })
     }
-    fn needs_confirmation(&self, args: &Value) -> bool { outside_root(&self.root, path_arg(args)).is_some() }
-    fn preview(&self, args: &Value) -> Option<String> { outside_warning(&self.root, args) }
+    fn needs_confirmation(&self, args: &Value) -> bool { read_warning(&self.root, path_arg(args)).is_some() }
+    fn preview(&self, args: &Value) -> Option<String> { read_warning(&self.root, path_arg(args)) }
     async fn call(&self, args: Value) -> Result<String> {
         let a: SearchArgs = parse(args)?;
         let re = regex::Regex::new(&a.pattern).context("invalid regex")?;
@@ -290,6 +320,11 @@ fn search_tree(re: &regex::Regex, root: &Path, base: &Path, limit: usize) -> Res
         .filter(|e| e.file_type().is_file())
     {
         if entry.metadata().map_or(true, |m| m.len() > MAX_SEARCH_FILE) {
+            continue;
+        }
+        // A secrets file named outright was approved; one met on the way
+        // through a directory was not.
+        if entry.depth() > 0 && holds_secrets(entry.path()) {
             continue;
         }
         let Ok(bytes) = std::fs::read(entry.path()) else { continue };
@@ -501,6 +536,38 @@ mod tests {
         let text = "one\r\ntwo\r\nthree\r\n";
         let (new, _) = apply_edit(text, &edit("one\ntwo", "1\n2\n2b", false)).unwrap();
         assert_eq!(new, "1\r\n2\r\n2b\r\nthree\r\n");
+    }
+
+    #[test]
+    fn secret_files_ask_even_inside_the_working_directory() {
+        for name in [".env", ".env.local", ".ENV.production", "server.pem", "tls.key", "id_ed25519", ".npmrc",
+                     "credentials.json", "store.p12", "deploy/.env"] {
+            assert!(holds_secrets(Path::new(name)), "{name}");
+        }
+        for name in [".env.example", ".env.sample", "id_ed25519.pub", "keys.rs", "README.md", "environment.ts", ".envrc"] {
+            assert!(!holds_secrets(Path::new(name)), "{name}");
+        }
+        let root = std::env::current_dir().unwrap();
+        let read = ReadFile { root: root.clone() };
+        assert!(read.needs_confirmation(&json!({ "path": ".env" })));
+        assert!(read.preview(&json!({ "path": "config/.env" })).unwrap().contains("may hold secrets"));
+        assert!(!read.needs_confirmation(&json!({ "path": "src/main.rs" })));
+        assert!(SearchFiles { root: root.clone() }.needs_confirmation(&json!({ "pattern": "x", "path": ".env" })));
+        assert!(!ListDir { root }.needs_confirmation(&json!({ "path": "." })));
+    }
+
+    #[test]
+    fn search_skips_secret_files_found_in_a_directory() {
+        let dir = std::env::temp_dir().join(format!("shuttle-search-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "token here\n").unwrap();
+        std::fs::write(dir.join("prod.pem"), "token here\n").unwrap();
+        let re = regex::Regex::new("token").unwrap();
+        let found = search_tree(&re, &dir, &dir, 50).unwrap();
+        let named = search_tree(&re, &dir.join("prod.pem"), &dir, 50).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(found.contains("notes.txt") && !found.contains("prod.pem"), "{found}");
+        assert!(named.contains("prod.pem"), "{named}");
     }
 
     #[test]
