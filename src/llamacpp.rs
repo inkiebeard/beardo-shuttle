@@ -43,6 +43,9 @@ pub struct LlamaCpp {
 struct Server {
     model: String,
     base: String,
+    /// Sent as a bearer token: without one, anything on this machine (a web
+    /// page in a browser included) could drive the server.
+    key: String,
     /// The window it actually loaded with; `--fit` may shrink what was asked.
     n_ctx: Option<u64>,
     /// The model's own sampling defaults, as llama-server fields.
@@ -86,17 +89,17 @@ impl LlamaCpp {
     }
 
     /// The server for `model`, starting it (and stopping any other) first.
-    async fn ensure(&self, model: &str, events: &Events) -> Result<(String, Map<String, Value>)> {
+    async fn ensure(&self, model: &str, events: &Events) -> Result<(String, String, Map<String, Value>)> {
         let mut slot = self.server.lock().await;
         if let Some(s) = slot.as_ref().filter(|s| s.model == model) {
-            return Ok((s.base.clone(), s.defaults.clone()));
+            return Ok((s.base.clone(), s.key.clone(), s.defaults.clone()));
         }
         // Free the old model's memory before loading the next.
         if let Some(mut old) = slot.take() {
             let _ = old.child.kill().await;
         }
         let server = self.start(model, events).await?;
-        let out = (server.base.clone(), server.defaults.clone());
+        let out = (server.base.clone(), server.key.clone(), server.defaults.clone());
         *slot = Some(server);
         Ok(out)
     }
@@ -114,6 +117,14 @@ impl LlamaCpp {
         if let Some(n) = self.ctx {
             cmd.args(["--ctx-size", &n.to_string()]);
         }
+        let key = match configured_key(&self.extra_args)? {
+            Some(key) => key,
+            None => {
+                let key = random_key();
+                cmd.args(["--api-key", &key]);
+                key
+            }
+        };
         let loras = lora_args(&stored.adapters, &self.config.loras_for(model))?;
         cmd.args(&loras.args);
         cmd.args(&self.extra_args);
@@ -181,14 +192,14 @@ impl LlamaCpp {
         }
 
         if let Some(body) = scales_body(&loras.scales) {
-            let set = self.http.post(format!("{base}/lora-adapters")).json(&body).send().await;
+            let set = self.http.post(format!("{base}/lora-adapters")).bearer_auth(&key).json(&body).send().await;
             match set {
                 Ok(r) if r.status().is_success() => {}
                 Ok(r) => bail!("llama-server would not set the LoRA strengths: {}", error_message(&r.text().await.unwrap_or_default())),
                 Err(e) => bail!("setting the LoRA strengths: {e}"),
             }
         }
-        let n_ctx = self.props(&base).await;
+        let n_ctx = self.props(&base, &key).await;
         let where_ = log.lock().unwrap().offload.clone().unwrap_or_else(|| "on the CPU".into());
         let with = if loras.names.is_empty() { String::new() } else { format!(", LoRA {}", loras.names.join(" + ")) };
         let _ = events.send(Event::Notice(format!(
@@ -201,12 +212,12 @@ impl LlamaCpp {
 
         let mut defaults = Map::new();
         sampling(&stored.params, &mut defaults);
-        Ok(Server { model: model.to_string(), base, n_ctx, defaults, child })
+        Ok(Server { model: model.to_string(), base, key, n_ctx, defaults, child })
     }
 
     /// The context window the server loaded with.
-    async fn props(&self, base: &str) -> Option<u64> {
-        let props: Value = self.http.get(format!("{base}/props")).send().await.ok()?.json().await.ok()?;
+    async fn props(&self, base: &str, key: &str) -> Option<u64> {
+        let props: Value = self.http.get(format!("{base}/props")).bearer_auth(key).send().await.ok()?.json().await.ok()?;
         props.pointer("/default_generation_settings/n_ctx")?.as_u64()
     }
 }
@@ -294,6 +305,40 @@ fn scales_body(scales: &[f32]) -> Option<Value> {
         return None;
     }
     Some(Value::Array(scales.iter().enumerate().map(|(id, scale)| json!({ "id": id, "scale": scale })).collect()))
+}
+
+/// A key set in `llama_args` (`--api-key K`, or the first line of
+/// `--api-key-file F`), which shuttle then sends instead of making its own.
+fn configured_key(args: &[String]) -> Result<Option<String>> {
+    let value = |flag: &str| {
+        let joined = format!("{flag}=");
+        args.iter().enumerate().rev().find_map(|(i, a)| match a.strip_prefix(&joined) {
+            Some(v) => Some(v.to_string()),
+            None if a == flag => args.get(i + 1).cloned(),
+            None => None,
+        })
+    };
+    if let Some(keys) = value("--api-key") {
+        // llama-server takes several, comma-separated; any one will do.
+        return Ok(keys.split(',').next().map(str::to_string));
+    }
+    if let Some(file) = value("--api-key-file") {
+        let text = std::fs::read_to_string(&file).with_context(|| format!("reading --api-key-file {file}"))?;
+        return Ok(text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string));
+    }
+    Ok(None)
+}
+
+/// 128 random bits as hex, from the OS-seeded keys std gives every
+/// `RandomState`; no crate needed for a key that lives as long as shuttle.
+fn random_key() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let half = |salt: u64| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(salt);
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(1), half(2))
 }
 
 fn free_port() -> Result<u16> {
@@ -561,11 +606,12 @@ impl Backend for LlamaCpp {
         events: &Events,
     ) -> Result<Message> {
         let _ = events.send(Event::Request);
-        let (base, defaults) = self.ensure(model, events).await?;
+        let (base, key, defaults) = self.ensure(model, events).await?;
         let body = request_body(messages, tools, &opts, &defaults);
         let resp = self
             .http
             .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&key)
             .json(&body)
             .send()
             .await
@@ -654,6 +700,24 @@ impl Backend for LlamaCpp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn makes_a_fresh_key_unless_llama_args_sets_one() {
+        let (a, b) = (random_key(), random_key());
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(configured_key(&args(&["--n-gpu-layers", "20"])).unwrap(), None);
+        assert_eq!(configured_key(&args(&["--api-key", "k1,k2"])).unwrap().as_deref(), Some("k1"));
+        assert_eq!(configured_key(&args(&["--api-key=mine"])).unwrap().as_deref(), Some("mine"));
+        let file = std::env::temp_dir().join(format!("shuttle-key-{}", std::process::id()));
+        std::fs::write(&file, "\n  filed \nother\n").unwrap();
+        let from_file = configured_key(&args(&["--api-key-file", &file.display().to_string()]));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(from_file.unwrap().as_deref(), Some("filed"));
+        assert!(configured_key(&args(&["--api-key-file", "no/such/file"])).is_err());
+    }
 
     #[test]
     fn tool_results_answer_calls_in_order() {
