@@ -627,13 +627,16 @@ impl Backend for LlamaCpp {
         let mut calls: Vec<(String, String)> = vec![];
         let mut think = ThinkTags::default();
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        // Bytes, not text: a chunk can end partway through a character, so
+        // only whole lines are decoded.
+        let mut buf: Vec<u8> = Vec::new();
         let (mut thinking_guard, mut reply_guard) = Default::default();
         let mut looped = false;
         'read: while let Some(chunk) = stream.next().await {
-            buf.push_str(&String::from_utf8_lossy(&chunk.context("reading from llama-server")?));
-            while let Some(end) = buf.find('\n') {
-                let line: String = buf.drain(..=end).collect();
+            buf.extend_from_slice(&chunk.context("reading from llama-server")?);
+            while let Some(end) = buf.iter().position(|b| *b == b'\n') {
+                let bytes: Vec<u8> = buf.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&bytes);
                 let Some(data) = line.trim().strip_prefix("data:") else { continue };
                 let data = data.trim();
                 if data == "[DONE]" {
