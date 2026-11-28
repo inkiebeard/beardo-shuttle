@@ -213,12 +213,16 @@ impl Tool for FetchUrl {
         if !status.is_success() {
             bail!("HTTP {status}: {}", truncate(body, 500));
         }
-        let text = if ctype.contains("html") || looks_like_html(&body) {
-            html2text::from_read(body.as_bytes(), 100)
-        } else {
-            body
-        };
-        let collapsed = collapse_blank_lines(&text);
+        let html = ctype.contains("html") || looks_like_html(&body);
+        // Laying out up to 4 MiB of HTML is CPU work that can take a while;
+        // on the runtime it would stall the other tasks sharing its threads
+        // (input, Ctrl-C, the window's updates).
+        let collapsed = tokio::task::spawn_blocking(move || {
+            let text = if html { html2text::from_read(body.as_bytes(), 100) } else { body };
+            collapse_blank_lines(&text)
+        })
+        .await
+        .context("converting the page to text")?;
         Ok(truncate(collapsed, a.max_chars.unwrap_or(20_000).min(MAX_OUTPUT)))
     }
 }
@@ -555,6 +559,25 @@ mod tests {
         assert!(err.contains("private or local"), "{err}");
         let err = f.call(json!({ "url": "http://localhost:9/" })).await.unwrap_err().to_string();
         assert!(err.contains("private or local"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fetch_turns_html_into_text() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let body = "<html><body><h1>Title</h1><p>Hello <b>world</b></p>\n\n\n\n<p>after</p></body></html>";
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+            sock.write_all(format!("{head}{body}").as_bytes()).await.unwrap();
+        });
+        let f = fetcher(FetchConfirm::Never, true);
+        let text = f.call(json!({ "url": format!("http://127.0.0.1:{port}/") })).await.unwrap();
+        assert!(text.contains("Title") && text.contains("Hello") && text.contains("world"), "{text}");
+        assert!(!text.contains("<p>") && !text.contains("\n\n\n"), "{text}");
     }
 
     #[test]
