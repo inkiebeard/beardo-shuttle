@@ -23,6 +23,13 @@ run the script once while online, then run it on each new machine with
 `-Offline` (`--offline`). Running it again is safe: it skips what is installed,
 resumes cut-off downloads, and rebuilds only after code changes.
 
+Downloads are checked before use, cached ones included. Piper and the voices
+must match the SHA-256 in `setup/checksums.txt`, and one that doesn't is deleted
+from the cache. A voice you add to `voices.txt` without a checksum line installs
+with a warning. Ollama isn't pinned to a version, so its Windows installer must
+carry a valid Ollama Inc. code signature and its macOS app must pass `codesign`.
+The Linux archive has neither and is trusted on HTTPS alone.
+
 The cache holds:
 
 - **Crates:** the Rust crates, vendored so the build needs no network.

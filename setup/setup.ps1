@@ -86,6 +86,40 @@ function Get-Cached($url, $dest) {
     return $true
 }
 
+# SHA-256 by file name, from checksums.txt.
+$Checksums = @{}
+foreach ($line in Read-List (Join-Path $PSScriptRoot 'checksums.txt')) {
+    $hash, $name = $line -split '\s+', 2
+    $Checksums[$name] = $hash.ToLower()
+}
+
+# Check a download against checksums.txt. A file that doesn't match is
+# deleted, so the next run fetches it afresh. With -Required a file with no
+# checksum is refused too; otherwise it is only warned about.
+function Assert-Checksum($file, [switch]$Required) {
+    $name = Split-Path $file -Leaf
+    $want = $Checksums[$name]
+    if (-not $want) {
+        if ($Required) { throw "$name has no checksum in setup\checksums.txt" }
+        Write-Note "warning: $name has no checksum in setup\checksums.txt; not verified"
+        return
+    }
+    $got = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
+    if ($got -ne $want) {
+        Remove-Item -Force $file
+        throw "$name failed its checksum (expected $want, got $got); removed it from the cache"
+    }
+}
+
+# Ollama isn't pinned, so its installer is checked by its code signature.
+function Assert-OllamaSigned($file) {
+    $sig = Get-AuthenticodeSignature $file
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )O=Ollama Inc\.(,|$)') {
+        Remove-Item -Force $file
+        throw "$(Split-Path $file -Leaf) isn't validly signed by Ollama Inc. ($($sig.Status)); removed it from the cache"
+    }
+}
+
 function Test-SameText($a, $b) {
     (Test-Path $a) -and (Test-Path $b) -and
     (((Get-Content -Raw $a) -replace "`r", '') -eq ((Get-Content -Raw $b) -replace "`r", ''))
@@ -113,6 +147,7 @@ function Install-Ollama {
         if (-not (Get-Cached 'https://ollama.com/download/OllamaSetup.exe' $installer)) {
             throw "Ollama isn't installed and its installer isn't cached in $Cache\ollama"
         }
+        Assert-OllamaSigned $installer
         Write-Note 'installing Ollama'
         Start-Process -Wait $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
         $script:Ollama = Find-Ollama
@@ -264,6 +299,7 @@ function Install-Piper {
         if (-not (Get-Cached "$PiperRelease/piper_windows_amd64.zip" $zip)) {
             throw "Piper isn't installed and its release isn't cached in $Cache\piper"
         }
+        Assert-Checksum $zip -Required
         New-Item -ItemType Directory -Force $Data | Out-Null
         Expand-Archive -Force $zip $Data   # the archive holds a piper\ folder
         if (-not (Test-Path (Join-Path $piper 'piper.exe'))) { throw "unpacking Piper left no $piper\piper.exe" }
@@ -283,6 +319,7 @@ function Install-Piper {
                 if (Test-Path $dest) { continue }
                 $cached = Join-Path $Cache "voices\$name$ext"
                 if (-not (Get-Cached "$url$ext" $cached)) { throw 'not cached' }
+                Assert-Checksum $cached
                 Copy-Item $cached $dest
             }
             Write-Note "voice $name"
@@ -387,10 +424,19 @@ foreach ($s in $steps) {
 if ($AllPlatforms -and -not $Offline) {
     Write-Step 'other platforms'
     foreach ($a in $PiperAssets) {
-        try { Get-Cached "$PiperRelease/$a" (Join-Path $Cache "piper\$a") | Out-Null } catch { Write-Problem $_.Exception.Message }
+        try {
+            $f = Join-Path $Cache "piper\$a"
+            Get-Cached "$PiperRelease/$a" $f | Out-Null
+            Assert-Checksum $f -Required
+        } catch { Write-Problem $_.Exception.Message }
     }
     foreach ($a in $OllamaAssets) {
-        try { Get-Cached "https://ollama.com/download/$a" (Join-Path $Cache "ollama\$a") | Out-Null } catch { Write-Problem $_.Exception.Message }
+        try {
+            $f = Join-Path $Cache "ollama\$a"
+            Get-Cached "https://ollama.com/download/$a" $f | Out-Null
+            # The others are checked by the machine that installs them.
+            if ($a -eq 'OllamaSetup.exe') { Assert-OllamaSigned $f }
+        } catch { Write-Problem $_.Exception.Message }
     }
 }
 

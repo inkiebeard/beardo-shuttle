@@ -101,6 +101,32 @@ get_cached() {
     mv -f "$2.part" "$2"
 }
 
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+
+# Check a download against checksums.txt. A file that doesn't match is
+# deleted, so the next run fetches it afresh. With "required" a file with
+# no checksum is refused too; otherwise it is only warned about.
+# (sh has no locals, hence the v_ names: callers' own variables survive.)
+verify() {
+    v_name=$(basename "$1")
+    v_want=$(read_list_pairs "$HERE/checksums.txt" | awk -v n="$v_name" '$2 == n { print $1 }')
+    if [ -z "$v_want" ]; then
+        [ "${2:-}" = required ] && { problem "$v_name has no checksum in setup/checksums.txt"; return 1; }
+        note "warning: $v_name has no checksum in setup/checksums.txt; not verified"
+        return 0
+    fi
+    v_got=$(sha256 "$1")
+    [ "$v_got" = "$v_want" ] && return 0
+    rm -f "$1"
+    problem "$v_name failed its checksum (expected $v_want, got $v_got); removed it from the cache"
+    return 1
+}
+
+# checksums.txt's lines, comments and blank lines dropped, both fields kept.
+read_list_pairs() { sed -e 's/#.*//' -e 's/\r$//' "$1" | awk 'NF >= 2 { print $1, $2 }'; }
+
 same_text() {
     [ -f "$1" ] && [ -f "$2" ] && [ "$(tr -d '\r' <"$1")" = "$(tr -d '\r' <"$2")" ]
 }
@@ -131,11 +157,18 @@ install_ollama() {
             [ -w "$apps" ] || { apps="$HOME/Applications"; mkdir -p "$apps"; }
             note "installing Ollama into $apps"
             ditto -xk "$zip" "$apps" || { fail "unpacking Ollama failed"; return; }
+            # Ollama isn't pinned, so the app is checked by its signature.
+            if ! codesign --verify --deep --strict "$apps/Ollama.app" 2>/dev/null; then
+                rm -rf "$apps/Ollama.app" "$zip"
+                fail "Ollama.app isn't validly signed; removed it and its download"; return
+            fi
         else
             [ -n "$OLLAMA_ASSET" ] || { fail "no Ollama build for $ARCH; see https://ollama.com/download"; return; }
             archive="$CACHE/ollama/$OLLAMA_ASSET"
             get_cached "https://ollama.com/download/$OLLAMA_ASSET" "$archive" ||
                 { fail "Ollama isn't installed and $OLLAMA_ASSET isn't cached in $CACHE/ollama"; return; }
+            # Ollama publishes no signature or checksum for this archive;
+            # HTTPS from ollama.com is all that vouches for it.
             command -v zstd >/dev/null 2>&1 || install_packages zstd
             command -v zstd >/dev/null 2>&1 || { fail "unpacking Ollama needs zstd; install it and re-run"; return; }
             # Where the official installer puts it, or ~/.local without root.
@@ -269,6 +302,7 @@ install_piper() {
         archive="$CACHE/piper/$PIPER_ASSET"
         get_cached "$PIPER_RELEASE/$PIPER_ASSET" "$archive" ||
             { fail "Piper isn't installed and $PIPER_ASSET isn't cached in $CACHE/piper"; return; }
+        verify "$archive" required || return
         mkdir -p "$DATA"
         tar -xzf "$archive" -C "$DATA" || { fail "unpacking Piper failed"; return; }   # holds a piper/ folder
         [ -x "$piper/piper" ] || { fail "unpacking Piper left no $piper/piper"; return; }
@@ -288,9 +322,15 @@ install_piper() {
             dest="$piper/voices/$name$ext"
             [ -f "$dest" ] && continue
             cached="$CACHE/voices/$name$ext"
-            if get_cached "$url$ext" "$cached"; then cp "$cached" "$dest"; else ok=0; fi
+            if ! get_cached "$url$ext" "$cached"; then ok=0
+            elif verify "$cached"; then cp "$cached" "$dest"
+            else ok=2
+            fi
         done
-        if [ $ok = 1 ]; then note "voice $name"; else problem "voice $name: not downloaded and not in the cache"; fi
+        case $ok in
+            1) note "voice $name" ;;
+            0) problem "voice $name: not downloaded and not in the cache" ;;
+        esac
     done
 }
 
@@ -373,7 +413,11 @@ fi
 
 if [ "$ALL" = 1 ] && [ "$OFFLINE" = 0 ]; then
     step "other platforms"
-    for a in $PIPER_ASSETS; do get_cached "$PIPER_RELEASE/$a" "$CACHE/piper/$a" || problem "download failed: $a"; done
+    for a in $PIPER_ASSETS; do
+        if get_cached "$PIPER_RELEASE/$a" "$CACHE/piper/$a"; then verify "$CACHE/piper/$a" required
+        else problem "download failed: $a"
+        fi
+    done
     for a in $OLLAMA_ASSETS; do get_cached "https://ollama.com/download/$a" "$CACHE/ollama/$a" || problem "download failed: $a"; done
 fi
 
