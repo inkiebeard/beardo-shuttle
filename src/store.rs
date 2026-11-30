@@ -30,6 +30,10 @@ pub struct Stored {
     /// LoRA adapters the model was made with (`ADAPTER` in its Modelfile),
     /// as GGUF files, applied at full strength as Ollama does.
     pub adapters: Vec<PathBuf>,
+    /// The vision projector, for a model Ollama stores as two files
+    /// (llama-server's `--mmproj`). None for a model that can't see, or
+    /// one whose single file Ollama's own engine reads.
+    pub projector: Option<PathBuf>,
 }
 
 /// From the config blob a manifest points to.
@@ -121,6 +125,7 @@ pub fn resolve(name: &str) -> Result<Stored> {
             info: Info::default(),
             params: Default::default(),
             adapters: vec![],
+            projector: None,
         });
     }
     let path = manifest_path(name);
@@ -142,6 +147,7 @@ pub fn resolve(name: &str) -> Result<Stored> {
             .filter(|l| l.media_type == "application/vnd.ollama.image.adapter")
             .map(|l| blob(&l.digest))
             .collect(),
+        projector: layer("projector").map(|l| blob(&l.digest)),
     })
 }
 

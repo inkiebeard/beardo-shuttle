@@ -384,10 +384,18 @@ pub fn config_dir() -> PathBuf {
         .join("beardo-shuttle")
 }
 
+#[cfg(not(test))]
 pub fn data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("beardo-shuttle")
+}
+
+/// Tests that save a session (any `Agent::turn`) write here, never into
+/// the user's own sessions.
+#[cfg(test)]
+pub fn data_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("beardo-shuttle-test-{}", std::process::id()))
 }
 
 impl Config {

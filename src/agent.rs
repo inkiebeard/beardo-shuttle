@@ -16,15 +16,15 @@ pub struct Agent {
     /// The model last reported as having no tool support, so the notice is
     /// shown once rather than every turn.
     no_tools_noted: std::sync::Mutex<Option<String>>,
-    /// Whether the model takes tools, as last found out: (model, answer).
-    /// Asking costs an Ollama request or a read of the GGUF's header, and
-    /// the answer doesn't change between turns.
-    takes_tools: std::sync::Mutex<Option<(String, bool)>>,
+    /// What the model can do (tools, vision, ...), as last found out:
+    /// (model, capabilities). Asking costs an Ollama request or a read of
+    /// the GGUF's header, and the answer doesn't change between turns.
+    capabilities: std::sync::Mutex<Option<(String, Vec<String>)>>,
 }
 
 impl Agent {
     pub fn new(client: Box<dyn Backend>, registry: Registry, config: Config, events: Events) -> Self {
-        Self { client, registry, config, events, no_tools_noted: Default::default(), takes_tools: Default::default() }
+        Self { client, registry, config, events, no_tools_noted: Default::default(), capabilities: Default::default() }
     }
 
     /// Switch to another backend, forgetting what the old one said.
@@ -36,19 +36,33 @@ impl Agent {
     /// Ask the backend afresh next turn, as after a pull that may have
     /// replaced a model under the same name.
     pub fn forget_models(&self) {
-        *self.takes_tools.lock().unwrap() = None;
+        *self.capabilities.lock().unwrap() = None;
+    }
+
+    /// Whether `model` has `capability` (`tools`, `vision`); None when the
+    /// backend can't say.
+    async fn has(&self, model: &str, capability: &str) -> Option<bool> {
+        let cached = self.capabilities.lock().unwrap().as_ref().filter(|(m, _)| m == model).map(|(_, c)| c.clone());
+        let caps = match cached {
+            Some(caps) => caps,
+            None => {
+                let caps = self.client.show(model).await.ok()?.capabilities;
+                *self.capabilities.lock().unwrap() = Some((model.to_string(), caps.clone()));
+                caps
+            }
+        };
+        Some(caps.iter().any(|c| c == capability))
     }
 
     /// Whether `model` takes tools; None when the backend can't say.
     async fn supports_tools(&self, model: &str) -> Option<bool> {
-        if let Some((m, yes)) = self.takes_tools.lock().unwrap().as_ref() {
-            if m == model {
-                return Some(*yes);
-            }
-        }
-        let yes = self.client.show(model).await.ok()?.supports_tools();
-        *self.takes_tools.lock().unwrap() = Some((model.to_string(), yes));
-        Some(yes)
+        self.has(model, "tools").await
+    }
+
+    /// Whether `model` reads images; None when the backend can't say, in
+    /// which case images are sent and the backend decides.
+    pub async fn supports_vision(&self, model: &str) -> Option<bool> {
+        self.has(model, "vision").await
     }
 
     /// Tool definitions to send: none for a model that cannot take them, which
@@ -74,14 +88,34 @@ impl Agent {
 
     /// Run one user turn to completion: call the model, execute any tool
     /// calls it makes, feed results back, repeat until it answers in prose.
-    pub async fn turn(&self, session: &mut Session, input: &str) -> Result<()> {
-        session.push_user(input);
+    /// `images` go with the prompt; a model that can't read them gets the
+    /// text alone, and the user is told which models could.
+    pub async fn turn(&self, session: &mut Session, input: &str, images: Vec<String>) -> Result<()> {
+        let attached = !images.is_empty();
+        session.push_user(input, images);
+        // Images earlier in the history are left out too when the model
+        // can't read them, but only this turn's are worth a notice.
+        let blind = session.messages.iter().any(|m| !m.images.is_empty())
+            && self.supports_vision(&self.config.model).await == Some(false);
+        if blind && attached {
+            let model = &self.config.model;
+            let alternatives = crate::images::vision_models(&*self.client).await;
+            self.notice(&format!(
+                "[{}; sending the text without the image]",
+                crate::images::no_vision_advice(model, &alternatives)
+            ));
+        }
         let defs = self.tool_defs().await;
         // Tool schemas ride along with every request, so they count too.
         let budget = self.config.context_tokens.saturating_sub(estimate_json_tokens(&defs));
 
         for _ in 0..self.config.max_tool_rounds {
-            let window = session.window(budget);
+            let mut window = session.window(budget);
+            if blind {
+                for m in &mut window {
+                    m.images.clear();
+                }
+            }
             let mut reply = self.chat(&window, &defs, self.opts()).await?;
             let only_thinking = reply.content.is_empty()
                 && reply.tool_calls.is_empty()
@@ -193,7 +227,7 @@ mod tests {
     use crate::ollama::{ModelCard, ModelDetails, RunningModel};
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     /// A backend whose only model, `tooled`, takes tools; counts `show`s.
     struct Counting(Arc<AtomicUsize>);
@@ -217,6 +251,70 @@ mod tests {
         async fn pull(&self, _: &str, _: &Events) -> Result<()> {
             Ok(())
         }
+    }
+
+    /// A backend whose model `seeing` reads images; it records the
+    /// messages of every chat and replies "ok".
+    #[derive(Default)]
+    struct Recording(Arc<Mutex<Vec<Vec<Message>>>>);
+
+    #[async_trait]
+    impl Backend for Recording {
+        async fn list_models(&self) -> Result<Vec<String>> {
+            Ok(vec!["seeing".into(), "blind".into()])
+        }
+        async fn show(&self, model: &str) -> Result<ModelCard> {
+            let capabilities = if model == "seeing" { vec!["vision".to_string()] } else { vec![] };
+            Ok(ModelCard { name: model.into(), capabilities, details: ModelDetails::default(), model_info: Default::default(), parameters: String::new() })
+        }
+        async fn running(&self) -> Result<Vec<RunningModel>> {
+            Ok(vec![])
+        }
+        async fn chat_stream(&self, _: &str, messages: &[Message], _: &[serde_json::Value], _: ChatOptions, _: &Events) -> Result<Message> {
+            self.0.lock().unwrap().push(messages.to_vec());
+            Ok(Message::new(Role::Assistant, "ok"))
+        }
+        async fn pull(&self, _: &str, _: &Events) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// One turn with an image on `model`: what reached the backend, and the
+    /// notices shown.
+    async fn turn_with_image(model: &str) -> (Vec<Message>, Vec<String>, Session) {
+        let sent = Arc::new(Mutex::new(vec![]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let config = Config { model: model.into(), ..Config::default() };
+        let agent = Agent::new(Box::new(Recording(sent.clone())), Registry { tools: vec![] }, config, tx);
+        let mut session = Session::new(&format!("vision-{model}"), model, "sys");
+        agent.turn(&mut session, "what's this?", vec!["aW1n".into()]).await.unwrap();
+        let mut notices = vec![];
+        while let Ok(e) = rx.try_recv() {
+            if let Event::Notice(n) = e {
+                notices.push(n);
+            }
+        }
+        let request = sent.lock().unwrap().pop().unwrap();
+        (request, notices, session)
+    }
+
+    #[tokio::test]
+    async fn images_reach_a_model_that_reads_them() {
+        let (request, notices, _) = turn_with_image("seeing").await;
+        assert_eq!(request.last().unwrap().images, ["aW1n"]);
+        assert!(notices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_blind_model_gets_the_text_and_the_user_is_pointed_to_one_that_sees() {
+        let (request, notices, session) = turn_with_image("blind").await;
+        let prompt = request.last().unwrap();
+        assert_eq!(prompt.content, "what's this?");
+        assert!(prompt.images.is_empty());
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("blind can't read images") && notices[0].contains("/model seeing"), "{}", notices[0]);
+        // The history keeps the image, for a retry on a model that can.
+        assert_eq!(session.messages[1].images, ["aW1n"]);
     }
 
     #[tokio::test]

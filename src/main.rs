@@ -5,6 +5,7 @@ mod events;
 mod gguf;
 #[cfg(feature = "gui")]
 mod gui;
+mod images;
 mod interrupt;
 mod llamacpp;
 mod markdown;
@@ -398,7 +399,8 @@ impl Repl {
         // the turn is over.
         let result = {
             let shell = &mut self.shell;
-            let turn = shell.agent.turn(&mut shell.session, input);
+            let images = std::mem::take(&mut shell.attachments);
+            let turn = shell.agent.turn(&mut shell.session, input, images);
             tokio::pin!(turn);
             let mut pending: Option<oneshot::Sender<bool>> = None;
             let result = loop {
@@ -501,6 +503,10 @@ impl Repl {
                 // it in full to copy, edit and send.
                 println!("{}", ui::dim("the prompt was:"));
                 println!("{}", ui::paint(ui::USER, &prompt));
+                let n = self.shell.attachments.len();
+                if n > 0 {
+                    println!("{}", ui::dim(&format!("its {n} image(s) are attached to your next prompt again; /image clear drops them")));
+                }
             }
         }
         Ok(Flow::Continue)

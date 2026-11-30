@@ -127,6 +127,9 @@ impl LlamaCpp {
         };
         let loras = lora_args(&stored.adapters, &self.config.loras_for(model))?;
         cmd.args(&loras.args);
+        if let Some(projector) = &stored.projector {
+            cmd.arg("--mmproj").arg(projector);
+        }
         cmd.args(&self.extra_args);
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         detach_from_ctrl_c(&mut cmd);
@@ -465,7 +468,15 @@ fn openai_messages(messages: &[Message]) -> Vec<Value> {
     for (i, m) in messages.iter().enumerate() {
         out.push(match m.role {
             Role::System => json!({ "role": "system", "content": m.content }),
-            Role::User => json!({ "role": "user", "content": m.content }),
+            Role::User if m.images.is_empty() => json!({ "role": "user", "content": m.content }),
+            Role::User => {
+                let mut parts = vec![json!({ "type": "text", "text": m.content })];
+                parts.extend(m.images.iter().map(|b64| {
+                    let url = format!("data:{};base64,{b64}", crate::images::mime_of(b64));
+                    json!({ "type": "image_url", "image_url": { "url": url } })
+                }));
+                json!({ "role": "user", "content": parts })
+            }
             Role::Assistant if m.tool_calls.is_empty() => json!({ "role": "assistant", "content": m.content }),
             Role::Assistant => {
                 unanswered.clear();
@@ -565,6 +576,10 @@ impl Backend for LlamaCpp {
         }
         if template.contains("<think>") || template.contains("enable_thinking") || template.contains("reasoning") {
             capabilities.push("thinking".into());
+        }
+        // llama-server reads images only through a separate projector file.
+        if stored.projector.is_some() {
+            capabilities.push("vision".into());
         }
         let or = |a: &str, b: Option<&str>| if a.is_empty() { b.unwrap_or("").to_string() } else { a.to_string() };
         let details = ModelDetails {
@@ -720,6 +735,16 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         assert_eq!(from_file.unwrap().as_deref(), Some("filed"));
         assert!(configured_key(&args(&["--api-key-file", "no/such/file"])).is_err());
+    }
+
+    #[test]
+    fn images_go_as_data_urls_beside_the_text() {
+        let png = crate::images::encode(b"\x89PNG\r\n\x1a\n");
+        let msg = Message { images: vec![png.clone()], ..Message::new(Role::User, "what's this?") };
+        let out = openai_messages(&[Message::new(Role::User, "plain"), msg]);
+        assert_eq!(out[0]["content"], "plain");
+        assert_eq!(out[1]["content"][0], json!({ "type": "text", "text": "what's this?" }));
+        assert_eq!(out[1]["content"][1]["image_url"]["url"], format!("data:image/png;base64,{png}"));
     }
 
     #[test]

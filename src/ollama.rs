@@ -40,11 +40,15 @@ pub struct Message {
     pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// Images attached to a prompt, base64-encoded PNG or JPEG, as Ollama
+    /// takes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl Message {
     pub fn new(role: Role, content: impl Into<String>) -> Self {
-        Self { role, content: content.into(), tool_calls: vec![], tool_name: None, thinking: None }
+        Self { role, content: content.into(), tool_calls: vec![], tool_name: None, thinking: None, images: vec![] }
     }
     pub fn tool_result(name: &str, content: impl Into<String>) -> Self {
         Self {
@@ -53,6 +57,7 @@ impl Message {
             tool_calls: vec![],
             tool_name: Some(name.to_string()),
             thinking: None,
+            images: vec![],
         }
     }
 }
@@ -107,6 +112,11 @@ impl ModelCard {
 
     pub fn supports_tools(&self) -> bool {
         self.capabilities.iter().any(|c| c == "tools")
+    }
+
+    /// Whether the model can read images in a prompt.
+    pub fn supports_vision(&self) -> bool {
+        self.capabilities.iter().any(|c| c == "vision")
     }
 
     /// Capabilities worth showing; every chat model has `completion`.

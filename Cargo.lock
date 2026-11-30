@@ -235,13 +235,16 @@ name = "beardo-shuttle"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "dirs",
  "eframe",
  "futures-util",
  "html2text",
+ "image",
  "libc",
  "regex",
  "reqwest",
@@ -1598,6 +1601,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

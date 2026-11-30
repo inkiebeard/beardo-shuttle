@@ -5,6 +5,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// What an image is taken to cost in the context window. Vision models vary
+/// (a few hundred tokens to over a thousand); this errs on the high side.
+pub const IMAGE_TOKENS: usize = 1024;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
     pub name: String,
@@ -180,14 +184,15 @@ impl Session {
     /// Start a new user turn. Reasoning from earlier turns is dropped: models
     /// only use thinking within the turn that produced it, and keeping it
     /// would bloat both the session file and every request.
-    pub fn push_user(&mut self, input: &str) {
+    pub fn push_user(&mut self, input: &str, images: Vec<String>) {
         for m in &mut self.messages {
             m.thinking = None;
         }
-        self.push(Message::new(Role::User, input));
+        self.push(Message { images, ..Message::new(Role::User, input) });
     }
 
-    /// Rough token estimate: ~4 chars per token.
+    /// Rough token estimate: ~4 chars per token, and `IMAGE_TOKENS` for
+    /// each image (its base64 says nothing about what the model makes of it).
     pub fn estimate_tokens(m: &Message) -> usize {
         let calls: usize = m
             .tool_calls
@@ -195,7 +200,7 @@ impl Session {
             .map(|c| c.function.name.len() + c.function.arguments.to_string().len())
             .sum();
         let thinking = m.thinking.as_ref().map_or(0, String::len);
-        (m.content.len() + thinking + calls) / 4 + 4
+        (m.content.len() + thinking + calls) / 4 + 4 + m.images.len() * IMAGE_TOKENS
     }
 
     /// The messages to send: the system prompt plus as many of the most
@@ -260,18 +265,19 @@ impl Session {
         self.prompt_index(n, expect).map(|_| ())
     }
 
-    /// Drop prompt `n` and everything after it, returning its text.
-    pub fn rewind_to(&mut self, n: usize, expect: Option<&str>) -> Result<String> {
+    /// Drop prompt `n` and everything after it, returning it (its text and
+    /// any images).
+    pub fn rewind_to(&mut self, n: usize, expect: Option<&str>) -> Result<Message> {
         let index = self.prompt_index(n, expect)?;
-        let text = self.messages[index].content.clone();
+        let prompt = self.messages[index].clone();
         self.messages.truncate(index);
-        Ok(text)
+        Ok(prompt)
     }
 
     /// A new session named `name` holding this one's history up to (not
     /// including) prompt `n`, with the same model and settings, and prompt
-    /// `n`'s text. This session is left as it is.
-    pub fn branch_before(&self, n: usize, expect: Option<&str>, name: &str) -> Result<(Session, String)> {
+    /// `n` itself. This session is left as it is.
+    pub fn branch_before(&self, n: usize, expect: Option<&str>, name: &str) -> Result<(Session, Message)> {
         path_for(name)?;
         let index = self.prompt_index(n, expect)?;
         let now = Utc::now();
@@ -283,7 +289,7 @@ impl Session {
             messages: self.messages[..index].to_vec(),
             settings: self.settings.clone(),
         };
-        Ok((branch, self.messages[index].content.clone()))
+        Ok((branch, self.messages[index].clone()))
     }
 
     /// Replace everything after the system prompt with a single summary turn.
@@ -367,9 +373,9 @@ mod tests {
     /// sys, then three exchanges; the second uses a tool.
     fn three_turns() -> Session {
         let mut s = Session::new("t", "m", "sys");
-        s.push_user("first");
+        s.push_user("first", vec![]);
         s.push(Message::new(Role::Assistant, "one"));
-        s.push_user("second");
+        s.push_user("second", vec![]);
         let mut call = msg(Role::Assistant, 0);
         call.tool_calls.push(ToolCall {
             function: FunctionCall { name: "read_file".into(), arguments: serde_json::json!({}) },
@@ -377,7 +383,7 @@ mod tests {
         s.push(call);
         s.push(Message::tool_result("read_file", "contents"));
         s.push(Message::new(Role::Assistant, "two"));
-        s.push_user("third");
+        s.push_user("third", vec![]);
         s.push(Message::new(Role::Assistant, "three"));
         s
     }
@@ -386,7 +392,7 @@ mod tests {
     fn rewinding_drops_the_prompt_and_everything_after_it() {
         let mut s = three_turns();
         assert_eq!(s.prompts(), ["first", "second", "third"]);
-        assert_eq!(s.rewind_to(2, None).unwrap(), "second");
+        assert_eq!(s.rewind_to(2, None).unwrap().content, "second");
         // System turn, first prompt and its answer remain.
         assert_eq!(s.messages.len(), 3);
         assert_eq!(s.prompts(), ["first"]);
@@ -400,8 +406,17 @@ mod tests {
         assert!(s.rewind_to(4, None).unwrap_err().to_string().contains("has 3"));
         assert!(s.rewind_to(2, Some("not what it says")).is_err());
         assert_eq!(s.messages.len(), 9, "a refused rewind changes nothing");
-        assert_eq!(s.rewind_to(3, Some("third")).unwrap(), "third");
+        assert_eq!(s.rewind_to(3, Some("third")).unwrap().content, "third");
         assert!(Session::new("t", "m", "sys").rewind_to(1, None).is_err());
+    }
+
+    #[test]
+    fn a_rewound_prompt_comes_back_with_its_images_which_count_as_context() {
+        let mut s = Session::new("t", "m", "sys");
+        s.push_user("look", vec!["aW1n".into()]);
+        let with = Session::estimate_tokens(&s.messages[1]);
+        assert!(with >= IMAGE_TOKENS);
+        assert_eq!(s.rewind_to(1, Some("look")).unwrap().images, ["aW1n"]);
     }
 
     #[test]
@@ -409,7 +424,7 @@ mod tests {
         let mut s = three_turns();
         s.settings.insert("think".into(), serde_json::json!(false));
         let (b, text) = s.branch_before(3, Some("third"), "t-3").unwrap();
-        assert_eq!(text, "third");
+        assert_eq!(text.content, "third");
         assert_eq!((b.name.as_str(), b.model.as_str()), ("t-3", "m"));
         assert_eq!(b.prompts(), ["first", "second"]);
         assert_eq!(b.settings, s.settings);
@@ -432,7 +447,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = |name: &str| dir.join(format!("{name}.json"));
         let mut s = Session::new("old", "m", "sys");
-        s.push_user("hello");
+        s.push_user("hello", vec![]);
         std::fs::write(file("old"), serde_json::to_vec(&s).unwrap()).unwrap();
         std::fs::write(file("other"), serde_json::to_vec(&Session::new("other", "m", "sys")).unwrap()).unwrap();
 

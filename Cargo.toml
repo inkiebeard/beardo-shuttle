@@ -32,15 +32,20 @@ walkdir = "2"
 regex = "1"
 unicode-width = "0.1"
 similar = "3"
+base64 = "0.22"
 # Only in builds with `--features gui`.
 eframe = { version = "0.36", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 # Plays Piper's speech in the window. Playback only: Piper hands over raw
 # samples, so no decoders are needed.
 rodio = { version = "0.23", optional = true, default-features = false, features = ["playback"] }
+# Images in the window: pasting them (eframe already builds arboard with
+# image support), and decoding PNG and JPEG for thumbnails and shrinking.
+arboard = { version = "3", optional = true, default-features = false, features = ["image-data"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
 
 [features]
 # A windowed front end: `shuttle --gui`, with read-aloud through Piper.
-gui = ["dep:eframe", "dep:rodio"]
+gui = ["dep:eframe", "dep:rodio", "dep:arboard", "dep:image"]
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

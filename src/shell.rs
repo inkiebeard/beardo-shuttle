@@ -5,7 +5,7 @@
 use crate::agent::Agent;
 use crate::config::{self, Config, Overrides};
 use crate::backend::{self, Backend};
-use crate::ollama::same_model;
+use crate::ollama::{same_model, Message};
 use crate::session::Session;
 use crate::tools::{self, Registry};
 use anyhow::Result;
@@ -22,6 +22,8 @@ pub const HELP: &str = "\
 /model             show the current model's card
 /model --list      list installed models and their capabilities
 /model <name>      switch model
+/image <path>      attach a PNG or JPEG to your next prompt
+/image             list what's attached · /image clear drops it all
 /pull <model>      download a model, e.g. qwen3:4b or hf.co/<user>/<repo>:<quant>
 /tools             list registered tools
 /config            show the settings in effect
@@ -75,9 +77,10 @@ pub enum Outcome {
     /// summary streams through events like a reply.
     Compact,
     /// The history now ends just before a prompt, here or in a new branch
-    /// session; `prompt` is that prompt's text. With `retry` the front end
-    /// sends it again now (a turn streams, like /compact); without, it hands
-    /// the text back for editing.
+    /// session; `prompt` is that prompt's text. Its images, if it had any,
+    /// are in `Shell::attachments` again. With `retry` the front end sends it
+    /// again now (a turn streams, like /compact); without, it hands the text
+    /// back for editing.
     Rewound { prompt: String, retry: bool, notes: Lines },
     /// Download a model. The front end runs `pull`, since its progress
     /// streams through events like a reply.
@@ -96,6 +99,9 @@ pub struct Shell {
     /// Whether the loaded context window has been compared with our budget
     /// since the model or its settings last changed.
     context_checked: bool,
+    /// Images (base64) to send with the next prompt: from /image, or put
+    /// back by a rewind. Front ends take them when they start a turn.
+    pub attachments: Vec<String>,
 }
 
 pub fn build_registry(config: &Config) -> Result<Registry> {
@@ -113,7 +119,7 @@ pub fn build_registry(config: &Config) -> Result<Registry> {
 
 impl Shell {
     pub fn new(agent: Agent, session: Session, base: Config, cli_settings: Overrides, no_tools: bool) -> Self {
-        Self { agent, session, base, cli_settings, no_tools, context_checked: false }
+        Self { agent, session, base, cli_settings, no_tools, context_checked: false, attachments: vec![] }
     }
 
     /// Keep the model this session remembers unless Ollama no longer has
@@ -275,13 +281,15 @@ impl Shell {
         // A different model loads with its own window.
         self.context_checked = false;
         lines.push((Tone::Normal, format!("model: {name}")));
+        lines.extend(self.vision_warning().await);
         Ok(lines)
     }
 
     /// Drop prompt `n` (the last if None) and everything after it, switching
     /// to `model` first if one is given. Returns the prompt's text. Checks
     /// everything before changing anything: a bad number, a stale `expect`
-    /// or an unknown model leaves the session as it was.
+    /// or an unknown model leaves the session as it was. The prompt's images
+    /// become the attachments for the next prompt.
     pub async fn rewind(&mut self, n: Option<usize>, expect: Option<&str>, model: Option<&str>) -> Result<(String, Lines)> {
         let n = n.unwrap_or_else(|| self.session.prompts().len());
         self.session.check_prompt(n, expect)?;
@@ -294,7 +302,7 @@ impl Shell {
         self.session.save()?;
         let dropped = before - self.session.messages.len();
         notes.push((Tone::Dim, format!("rewound to before prompt {n} ({dropped} messages dropped)")));
-        Ok((prompt, notes))
+        Ok((self.take_back(prompt), notes))
     }
 
     /// Copy this session up to (not including) prompt `n` into a new
@@ -314,7 +322,36 @@ impl Shell {
         branch.save()?;
         let mut notes = self.open_session(&name).await?;
         notes.insert(0, (Tone::Dim, format!("branched `{from}` before prompt {n} into session `{name}`")));
-        Ok((prompt, notes))
+        Ok((self.take_back(prompt), notes))
+    }
+
+    /// A prompt taken out of the history: its images become the
+    /// attachments again, and its text is returned.
+    fn take_back(&mut self, prompt: Message) -> String {
+        self.attachments = prompt.images;
+        prompt.content
+    }
+
+    /// Attach an image file to the next prompt, warning if the model in use
+    /// can't read it.
+    async fn attach(&mut self, path: &str) -> Result<Lines> {
+        let path = std::path::Path::new(path.trim_matches(|c| c == '"' || c == '\''));
+        self.attachments.push(crate::images::read_file(path)?);
+        let n = self.attachments.len();
+        let mut lines = say(Tone::Dim, format!("attached {} ({n} image{} for your next prompt)", path.display(), if n == 1 { "" } else { "s" }));
+        lines.extend(self.vision_warning().await);
+        Ok(lines)
+    }
+
+    /// A warning, with models that could, when images are attached and the
+    /// model in use can't read them.
+    pub async fn vision_warning(&self) -> Option<(Tone, String)> {
+        let model = &self.agent.config.model;
+        if self.attachments.is_empty() || self.agent.supports_vision(model).await != Some(false) {
+            return None;
+        }
+        let alternatives = crate::images::vision_models(&*self.agent.client).await;
+        Some((Tone::Error, crate::images::no_vision_advice(model, &alternatives)))
     }
 
     /// Every prompt in this session, numbered for /rewind, /retry and /branch.
@@ -362,6 +399,17 @@ impl Shell {
                 Ok(lines) => lines,
                 Err(e) => say(Tone::Error, format!("cannot switch: {e:#}")),
             },
+            ("image", None) if self.attachments.is_empty() => say(Tone::Dim, "nothing attached; /image <path> attaches a PNG or JPEG"),
+            ("image", None) => {
+                let mut lines = say(Tone::Normal, format!("{} image(s) attached to your next prompt; /image clear drops them", self.attachments.len()));
+                lines.extend(self.vision_warning().await);
+                lines
+            }
+            ("image", Some("clear")) => {
+                self.attachments.clear();
+                say(Tone::Dim, "attachments dropped")
+            }
+            ("image", Some(path)) => self.attach(path).await?,
             ("pull", None) => say(Tone::Error, "usage: /pull <model>, e.g. /pull qwen3:4b or /pull hf.co/<user>/<repo>:<quant>"),
             ("pull", Some(name)) => return Ok(Outcome::Pull(name.to_string())),
             ("rewind", None) => self.prompt_list(),

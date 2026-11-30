@@ -6,6 +6,8 @@
 //! each frame, sends prompts and slash commands to the worker, and answers
 //! tool approvals through the event's channel.
 
+mod attach;
+
 use crate::events::Event;
 use crate::markdown::parse::{LineKind, Parser, Piece, Style, Table, Word};
 use crate::ollama::Role;
@@ -16,6 +18,7 @@ use eframe::egui::{
     self, text::LayoutJob, Color32, FontId, Frame, Key, Label, Modifiers, RichText, ScrollArea, Stroke,
     TextFormat, TextStyle, TextWrapMode,
 };
+use attach::Attachment;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -75,7 +78,8 @@ pub fn run(shell: Shell, events: mpsc::UnboundedReceiver<Event>) -> Result<()> {
 // Worker: owns the shell, runs one request at a time.
 
 enum Request {
-    Prompt(String),
+    /// A prompt and the images attached to it (base64).
+    Prompt { text: String, images: Vec<String> },
     /// A slash command, without its `/`. Quiet ones come from the panels:
     /// their output is shown only if it is an error.
     Command { cmd: String, quiet: bool },
@@ -105,6 +109,8 @@ enum Update {
     /// the other updates.
     Snapshot(Box<Snapshot>),
     Models(Result<Vec<ModelRow>, String>),
+    /// Images a command attached (/image): add them to the input's.
+    Attach(Vec<String>),
 }
 
 enum Done {
@@ -116,8 +122,9 @@ enum Done {
     Cleared,
     /// Another session is open: its transcript so far, and notes.
     Opened { entries: Vec<Entry>, notes: Lines },
-    /// The history now ends before a prompt (see `Outcome::Rewound`).
-    Rewound { entries: Vec<Entry>, prompt: String, retry: bool, notes: Lines },
+    /// The history now ends before a prompt (see `Outcome::Rewound`), whose
+    /// images are back in `images`.
+    Rewound { entries: Vec<Entry>, prompt: String, images: Vec<String>, retry: bool, notes: Lines },
     Quit,
 }
 
@@ -157,6 +164,7 @@ struct ModelRow {
     name: String,
     size: String,
     capabilities: String,
+    vision: bool,
 }
 
 async fn worker(
@@ -175,9 +183,11 @@ async fn worker(
                 ctx.request_repaint();
                 continue;
             }
-            Request::Prompt(text) => {
+            Request::Prompt { text, mut images } => {
+                // Anything /image attached that the window hasn't taken yet.
+                images.splice(0..0, std::mem::take(&mut shell.attachments));
                 let result = tokio::select! {
-                    res = shell.agent.turn(&mut shell.session, &text) => Some(res),
+                    res = shell.agent.turn(&mut shell.session, &text, images) => Some(res),
                     _ = cancel.recv() => None,
                 };
                 finished(&mut shell, result).await
@@ -187,9 +197,13 @@ async fn worker(
                 Outcome::Cleared => Done::Cleared,
                 Outcome::Opened(notes) => Done::Opened { entries: transcript_from(&shell.session), notes },
                 Outcome::Quit => Done::Quit,
-                Outcome::Rewound { prompt, retry, notes } => {
-                    Done::Rewound { entries: transcript_from(&shell.session), prompt, retry, notes }
-                }
+                Outcome::Rewound { prompt, retry, notes } => Done::Rewound {
+                    entries: transcript_from(&shell.session),
+                    prompt,
+                    images: std::mem::take(&mut shell.attachments),
+                    retry,
+                    notes,
+                },
                 Outcome::Pull(name) => {
                     let result = tokio::select! {
                         res = crate::shell::pull(&shell.agent, &name) => Some(res),
@@ -230,6 +244,7 @@ async fn worker(
                     Ok((prompt, notes)) => Done::Rewound {
                         entries: transcript_from(&shell.session),
                         prompt,
+                        images: std::mem::take(&mut shell.attachments),
                         retry: matches!(how, How::Retry(_)),
                         notes,
                     },
@@ -237,6 +252,10 @@ async fn worker(
                 }
             }
         };
+        // What /image attached shows in the window's input, and goes from there.
+        if !shell.attachments.is_empty() {
+            let _ = updates.send(Update::Attach(std::mem::take(&mut shell.attachments)));
+        }
         let sent = updates.send(Update::Done(done)).and_then(|_| updates.send(Update::Snapshot(Box::new(Snapshot::of(&shell)))));
         if sent.is_err() {
             break;
@@ -252,6 +271,7 @@ async fn model_rows(shell: &Shell) -> Result<Vec<ModelRow>, String> {
             .into_iter()
             .map(|c| ModelRow {
                 capabilities: c.notable_capabilities().join(", "),
+                vision: c.supports_vision(),
                 size: c.details.parameter_size.clone(),
                 name: c.name,
             })
@@ -271,7 +291,8 @@ async fn finished(shell: &mut Shell, result: Option<Result<()>>) -> Done {
 // Transcript model.
 
 enum Entry {
-    User(String),
+    /// A prompt or command as sent, with any images.
+    User { text: String, images: Vec<Thumb> },
     /// Output of a slash command.
     Output(Lines),
     Reply(Reply),
@@ -280,6 +301,24 @@ enum Entry {
     Error(String),
     /// A long job under way, such as a model download; gone once it ends.
     Progress { text: String, fraction: Option<f32> },
+}
+
+/// An image in a prompt in the transcript. Its thumbnail is made the first
+/// time it is drawn, so opening a long session decodes only what is seen.
+struct Thumb {
+    b64: String,
+    /// None until drawn; then the thumbnail, or None if it can't be read.
+    texture: Option<Option<egui::TextureHandle>>,
+}
+
+impl Thumb {
+    fn new(b64: String) -> Self {
+        Self { b64, texture: None }
+    }
+
+    fn shown(a: &Attachment) -> Self {
+        Self { b64: a.b64.clone(), texture: Some(Some(a.thumb.clone())) }
+    }
 }
 
 #[derive(Default)]
@@ -396,7 +435,10 @@ fn transcript_from(session: &Session) -> Vec<Entry> {
     let mut entries = vec![];
     for m in &session.messages {
         match m.role {
-            Role::User => entries.push(Entry::User(m.content.clone())),
+            Role::User => entries.push(Entry::User {
+                text: m.content.clone(),
+                images: m.images.iter().cloned().map(Thumb::new).collect(),
+            }),
             Role::Assistant => {
                 if !m.content.trim().is_empty() {
                     let mut doc = Doc::default();
@@ -425,6 +467,13 @@ fn transcript_from(session: &Session) -> Vec<Entry> {
 
 // ---------------------------------------------------------------------------
 // The window.
+
+/// A prompt or command entered while a turn ran, with the images that were
+/// attached when it was entered.
+struct Queued {
+    text: String,
+    images: Vec<Attachment>,
+}
 
 #[derive(Default)]
 struct State {
@@ -476,7 +525,20 @@ struct State {
     resend: Option<String>,
     /// Prompts and commands entered while a turn ran, sent in order once
     /// it is over.
-    queue: std::collections::VecDeque<String>,
+    queue: std::collections::VecDeque<Queued>,
+    /// Images to send with the next prompt.
+    attachments: Vec<Attachment>,
+    /// Images (base64) from the worker, to turn into attachments when there
+    /// is a context to make thumbnails with: (images, whether they replace
+    /// the ones there, as a rewound prompt's do).
+    incoming: Vec<(Vec<String>, bool)>,
+    /// What a paste brought, found before egui saw the paste.
+    pasted: Vec<attach::Pasted>,
+    /// A Cmd/Ctrl+V that egui turned into a text paste, so its key-up isn't
+    /// taken for an image-only paste too.
+    text_pasted: bool,
+    /// The file dialog is open; its choice arrives here.
+    picking: Option<std_mpsc::Receiver<Result<Vec<std::path::PathBuf>>>>,
     /// Where the prompts were drawn last frame; a right-click there opens
     /// the prompt's menu rather than the selected-text one.
     prompt_rects: Vec<egui::Rect>,
@@ -585,6 +647,7 @@ impl App {
                     self.state.snapshot = *snapshot;
                 }
                 Update::Models(models) => self.state.models = Some(models),
+                Update::Attach(images) => self.state.incoming.push((images, false)),
             }
         }
     }
@@ -603,33 +666,41 @@ impl App {
     /// terminal does.
     fn send(&mut self) {
         let text = self.state.input.trim().to_string();
-        if text.is_empty() {
+        // Images alone make a prompt; a command leaves them for the next one.
+        let command = text.starts_with('/');
+        if text.is_empty() && (self.state.attachments.is_empty() || command) {
             return;
         }
         self.state.input.clear();
+        let images = if command { vec![] } else { std::mem::take(&mut self.state.attachments) };
         if self.state.busy.is_some() {
-            self.state.queue.push_back(text);
+            self.state.queue.push_back(Queued { text, images });
         } else {
-            self.send_text(text);
+            self.send_text(text, images);
         }
     }
 
     /// Send a prompt or command that isn't (or is no longer) in the input.
-    fn send_text(&mut self, text: String) {
+    fn send_text(&mut self, text: String, images: Vec<Attachment>) {
         if self.state.busy.is_some() {
             return;
         }
         self.state.focus_input = true;
-        self.state.entries.push(Entry::User(text.clone()));
         self.state.busy = Some(Instant::now());
         match text.strip_prefix('/') {
             Some(cmd) => {
+                self.state.entries.push(Entry::User { text: text.clone(), images: vec![] });
+                // Not a prompt: its images wait for the next one.
+                self.state.attachments.splice(0..0, images);
                 self.state.status = "working".into();
                 let _ = self.requests.send(Request::Command { cmd: cmd.to_string(), quiet: false });
             }
             None => {
+                let thumbs = images.iter().map(Thumb::shown).collect();
+                self.state.entries.push(Entry::User { text: text.clone(), images: thumbs });
                 self.state.status = "waiting for model".into();
-                let _ = self.requests.send(Request::Prompt(text));
+                let images = images.into_iter().map(|a| a.b64).collect();
+                let _ = self.requests.send(Request::Prompt { text, images });
             }
         }
     }
@@ -742,8 +813,11 @@ impl State {
                 }
                 self.focus_input = true;
             }
-            Done::Rewound { entries, prompt, retry, notes } => {
+            Done::Rewound { entries, prompt, images, retry, notes } => {
                 self.entries = entries;
+                // The prompt's images come back with it, in place of any
+                // attached since, as its text replaces the input's.
+                self.incoming.push((images, true));
                 if !notes.is_empty() {
                     self.entries.push(Entry::Output(notes));
                 }
@@ -766,6 +840,7 @@ impl eframe::App for App {
     /// before egui sees it: egui treats any press on a label as the start of
     /// a new selection, which would collapse the one the menu is for.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.catch_image_paste(raw_input);
         let has_selection = ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
         if !has_selection {
             return;
@@ -790,8 +865,10 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.pump();
+        self.take_in_images(ui.ctx());
         if let Some(prompt) = self.state.resend.take() {
-            self.send_text(prompt);
+            let images = std::mem::take(&mut self.state.attachments);
+            self.send_text(prompt, images);
         }
         if let Some((n, expect, how)) = self.state.rewind_request.take() {
             if self.state.busy.is_none() {
@@ -804,7 +881,7 @@ impl eframe::App for App {
         // carries on after a cancel or an error as the terminal does.
         if self.state.busy.is_none() {
             if let Some(next) = self.state.queue.pop_front() {
-                self.send_text(next);
+                self.send_text(next.text, next.images);
             }
         }
         self.read_aloud(ui.ctx());
@@ -840,6 +917,9 @@ impl eframe::App for App {
         if !self.state.queue.is_empty() {
             egui::Panel::bottom("queue").resizable(false).show(ui, |ui| self.queue_bar(ui));
         }
+        if !self.state.attachments.is_empty() {
+            egui::Panel::bottom("attachments").resizable(false).show(ui, |ui| self.attachments_bar(ui));
+        }
         if self.state.show_sessions {
             egui::Panel::left("sessions").default_size(200.0).size_range(140.0..=360.0).show(ui, |ui| self.sessions_panel(ui));
         }
@@ -854,6 +934,7 @@ impl eframe::App for App {
             });
         });
         self.selection_menu(ui);
+        self.drop_hint(ui);
     }
 }
 
@@ -1360,7 +1441,7 @@ impl App {
             let busy = self.state.busy.is_some();
             // While a turn runs, text in the box is queued and an empty box
             // means the button stops the turn.
-            let queue = busy && !self.state.input.trim().is_empty();
+            let queue = busy && !(self.state.input.trim().is_empty() && self.state.attachments.is_empty());
             let button = match (busy, queue) {
                 (false, _) => "Send",
                 (true, true) => "Queue",
@@ -1374,7 +1455,7 @@ impl App {
                 .hint_text(if busy {
                     "working… · Enter queues a message for after it · Esc to stop"
                 } else {
-                    "Message or /command · Enter to send · Shift+Enter for a newline"
+                    "Message or /command · Enter to send · Shift+Enter for a newline · paste or drop images"
                 });
             let response = egui::ScrollArea::vertical()
                 .id_salt("prompt_scroll")
@@ -1395,13 +1476,22 @@ impl App {
                 response.request_focus();
                 self.state.focus_input = false;
             }
-            if ui.add_sized([60.0, 40.0], egui::Button::new(button)).clicked() {
-                if busy && !queue {
-                    let _ = self.cancel.send(());
-                } else {
-                    self.send();
+            ui.vertical(|ui| {
+                if ui.add_sized([60.0, 40.0], egui::Button::new(button)).clicked() {
+                    if busy && !queue {
+                        let _ = self.cancel.send(());
+                    } else {
+                        self.send();
+                    }
                 }
-            }
+                let picking = self.state.picking.is_some();
+                let attach = ui
+                    .add_enabled(!picking, egui::Button::new("📎").min_size(egui::vec2(60.0, 0.0)))
+                    .on_hover_text("Attach PNG or JPEG images (or paste them, or drop them on the window)");
+                if attach.clicked() {
+                    self.pick_images(ui.ctx());
+                }
+            });
         });
         ui.add_space(4.0);
         if enter {
@@ -1426,7 +1516,7 @@ impl App {
             }
         });
         let input_free = self.state.input.trim().is_empty();
-        for (i, text) in self.state.queue.iter().enumerate() {
+        for (i, Queued { text, images }) in self.state.queue.iter().enumerate() {
             ui.horizontal(|ui| {
                 if ui.small_button("✕").on_hover_text("Don't send this").clicked() {
                     drop = Some(Some(i));
@@ -1439,6 +1529,10 @@ impl App {
                     edit = Some(i);
                 }
                 ui.label(RichText::new("⏳").color(QUEUED_COLOR));
+                if !images.is_empty() {
+                    ui.label(RichText::new(format!("🖼{}", images.len())).color(QUEUED_COLOR))
+                        .on_hover_text(format!("{} image(s) go with it", images.len()));
+                }
                 // One line each; the whole text shows on hover.
                 let first = text.lines().next().unwrap_or_default();
                 let more = if text.lines().nth(1).is_some() { " …" } else { "" };
@@ -1448,8 +1542,9 @@ impl App {
         }
         ui.add_space(2.0);
         if let Some(i) = edit {
-            if let Some(text) = self.state.queue.remove(i) {
+            if let Some(Queued { text, images }) = self.state.queue.remove(i) {
                 self.state.input = text;
+                self.state.attachments.extend(images);
                 self.state.caret_to_end = true;
                 self.state.focus_input = true;
             }
@@ -1462,6 +1557,240 @@ impl App {
             None => {}
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Attaching images.
+
+impl App {
+    /// Look at a paste before egui does. Image files copied in a file
+    /// manager are attached in place of the names egui would paste as text;
+    /// an image with no text beside it (a screenshot) is attached too, which
+    /// egui would otherwise drop, as it pastes only text.
+    fn catch_image_paste(&mut self, raw_input: &mut egui::RawInput) {
+        let state = &mut self.state;
+        let mut files_pasted = false;
+        for event in &raw_input.events {
+            match event {
+                egui::Event::Paste(_) => {
+                    state.text_pasted = true;
+                    if let Some(found @ attach::Pasted::Files(_)) = attach::from_clipboard(true) {
+                        state.pasted.push(found);
+                        files_pasted = true;
+                    }
+                }
+                // egui-winit sends nothing when Cmd/Ctrl+V finds no text,
+                // but the V still comes up.
+                egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } if modifiers.command => {
+                    if !std::mem::take(&mut state.text_pasted) {
+                        state.pasted.extend(attach::from_clipboard(false));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if files_pasted {
+            raw_input.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
+        }
+    }
+
+    /// Open the file dialog on its own thread, since it blocks until closed.
+    fn pick_images(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std_mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(attach::pick_files());
+            ctx.request_repaint();
+        });
+        self.state.picking = Some(rx);
+    }
+
+    /// Turn everything that arrived since last frame (dialog choices,
+    /// drops, pastes, images from the worker) into attachments.
+    fn take_in_images(&mut self, ctx: &egui::Context) {
+        let state = &mut self.state;
+        let mut errors = vec![];
+        let mut add = |state: &mut State, made: Result<Attachment>| match made {
+            Ok(a) => state.attachments.push(a),
+            Err(e) => errors.push(format!("{e:#}")),
+        };
+        if let Some(rx) = &state.picking {
+            match rx.try_recv() {
+                Ok(Ok(paths)) => {
+                    state.picking = None;
+                    for p in paths {
+                        add(state, Attachment::from_file(ctx, &p));
+                    }
+                }
+                Ok(Err(e)) => {
+                    state.picking = None;
+                    add(state, Err(e));
+                }
+                Err(std_mpsc::TryRecvError::Disconnected) => state.picking = None,
+                Err(std_mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            add(state, Attachment::from_file(ctx, file.path()));
+        }
+        for pasted in std::mem::take(&mut state.pasted) {
+            match pasted {
+                attach::Pasted::Files(paths) => {
+                    for p in paths {
+                        add(state, Attachment::from_file(ctx, &p));
+                    }
+                }
+                attach::Pasted::Image(make) => add(state, make(ctx)),
+            }
+        }
+        for (images, replace) in std::mem::take(&mut state.incoming) {
+            if replace {
+                state.attachments.clear();
+            }
+            for b64 in images {
+                add(state, Attachment::from_b64(ctx, b64));
+            }
+        }
+        for e in errors {
+            state.entries.push(Entry::Error(format!("attaching: {e}")));
+        }
+    }
+
+    /// Whether the model in use reads images: None until the model list
+    /// says.
+    fn model_sees(&self) -> Option<bool> {
+        let current = &self.state.snapshot.model;
+        match &self.state.models {
+            Some(Ok(rows)) => rows.iter().find(|r| crate::ollama::same_model(&r.name, current)).map(|r| r.vision),
+            _ => None,
+        }
+    }
+
+    /// The images waiting to go with the next prompt, above the input, and
+    /// a warning with a way out when the model in use can't read them.
+    fn attachments_bar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, a) in self.state.attachments.iter().enumerate() {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        let size = fit(a.thumb.size_vec2(), 40.0);
+                        ui.add(egui::Image::new((a.thumb.id(), size)))
+                            .on_hover_ui(|ui| {
+                                ui.add(egui::Image::new((a.thumb.id(), fit(a.thumb.size_vec2(), 256.0))));
+                            });
+                        ui.vertical(|ui| {
+                            ui.add(Label::new(RichText::new(&a.label).small()).truncate());
+                            ui.label(RichText::new(format!("{}×{}", a.width, a.height)).small().weak());
+                        });
+                        if ui.small_button("✕").on_hover_text("Don't send this image").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                });
+            }
+            if self.state.attachments.len() > 1 && ui.small_button("clear all").clicked() {
+                remove = Some(usize::MAX);
+            }
+        });
+        match remove {
+            Some(usize::MAX) => self.state.attachments.clear(),
+            Some(i) => {
+                self.state.attachments.remove(i);
+            }
+            None => {}
+        }
+        if self.model_sees() == Some(false) {
+            self.vision_warning(ui);
+        }
+        ui.add_space(2.0);
+    }
+
+    /// The model in use can't read images: say so, and offer the installed
+    /// models that can, or one to pull.
+    fn vision_warning(&mut self, ui: &mut egui::Ui) {
+        let model = self.state.snapshot.model.clone();
+        let able: Vec<String> = match &self.state.models {
+            Some(Ok(rows)) => rows.iter().filter(|r| r.vision).map(|r| r.name.clone()).collect(),
+            _ => vec![],
+        };
+        let idle = self.state.busy.is_none();
+        let mut command = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("⚠ {model} can't read images; it would get only your text."))
+                    .color(ui.visuals().warn_fg_color),
+            );
+            if able.is_empty() {
+                let pull = format!("pull {}", crate::images::SUGGESTED_PULL);
+                if ui
+                    .add_enabled(idle, egui::Button::new(format!("⬇ {pull}")))
+                    .on_hover_text("No installed model reads images; download a small one that does, with tools too")
+                    .clicked()
+                {
+                    command = Some((pull, false));
+                }
+            } else {
+                ui.label(RichText::new("Switch to:").weak());
+                for name in &able {
+                    if ui
+                        .add_enabled(idle, egui::Button::new(RichText::new(name).color(USER_COLOR)))
+                        .on_hover_text("Use this model for the session; the images stay attached")
+                        .clicked()
+                    {
+                        command = Some((format!("model {name}"), true));
+                    }
+                }
+            }
+        });
+        match command {
+            Some((cmd, true)) => self.quiet(cmd),
+            // A pull shows its progress in the transcript.
+            Some((cmd, false)) => self.send_text(format!("/{cmd}"), vec![]),
+            None => {}
+        }
+    }
+
+    /// While files are dragged over the window, say what dropping does.
+    fn drop_hint(&mut self, ui: &mut egui::Ui) {
+        if ui.input(|i| i.raw.hovered_files.is_empty()) {
+            return;
+        }
+        let rect = ui.ctx().content_rect();
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_hint")));
+        painter.rect_filled(rect, 0.0, Color32::from_black_alpha(170));
+        painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Drop images to attach them", FontId::proportional(22.0), Color32::WHITE);
+    }
+}
+
+/// `size` scaled to fit a square of `side`, never enlarged.
+fn fit(size: egui::Vec2, side: f32) -> egui::Vec2 {
+    size * (side / size.x.max(size.y)).min(1.0)
+}
+
+/// A prompt's images, under its text: small, larger on hover.
+fn draw_prompt_images(ui: &mut egui::Ui, left: Option<f32>, images: &mut [Thumb]) {
+    ui.horizontal(|ui| {
+        if let Some(left) = left {
+            ui.add_space((left - ui.cursor().left()).max(0.0) + 12.0);
+        }
+        for thumb in images.iter_mut() {
+            let texture = thumb.texture.get_or_insert_with(|| attach::thumbnail_of(ui.ctx(), &thumb.b64));
+            match texture {
+                Some(t) => {
+                    ui.add(egui::Image::new((t.id(), fit(t.size_vec2(), 96.0))))
+                        .on_hover_ui(|ui| {
+                            ui.add(egui::Image::new((t.id(), fit(t.size_vec2(), 256.0))));
+                        });
+                }
+                None => {
+                    ui.label(RichText::new("🖼 (unreadable image)").weak());
+                }
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1532,7 +1861,7 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State, viewport: egui::Rect) {
         if let Some(h) = heights[i].filter(|_| i < always) {
             let at = start - top;
             if at + h < near.top() || at > near.bottom() {
-                if matches!(entry, Entry::User(text) if !text.starts_with('/')) {
+                if matches!(entry, Entry::User { text, .. } if !text.starts_with('/')) {
                     prompt_no += 1;
                 }
                 ui.add_space(h);
@@ -1540,7 +1869,7 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State, viewport: egui::Rect) {
             }
         }
         match entry {
-            Entry::User(text) => {
+            Entry::User { text, images } => {
                 ui.add_space(8.0);
                 let number = (!text.starts_with('/')).then(|| {
                     prompt_no += 1;
@@ -1573,6 +1902,9 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State, viewport: egui::Rect) {
                     if let Some(how) = chosen {
                         picked = Some((n, text.clone(), how));
                     }
+                }
+                if !images.is_empty() {
+                    draw_prompt_images(ui, text_left, images);
                 }
             }
             Entry::Output(lines) => draw_output(ui, lines),

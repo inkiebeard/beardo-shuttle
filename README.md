@@ -83,7 +83,7 @@ shuttle --no-think "..."                         # disable the thinking phase (f
 shuttle sessions | rename <old> <new> | forget <name> | models | pull <model> | init
 ```
 
-REPL commands: `/help /clear /compact /rewind /retry /branch /model /pull /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /rename <new> /forget <name> /quit`.
+REPL commands: `/help /clear /compact /rewind /retry /branch /model /pull /image <path> /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /rename <new> /forget <name> /quit`.
 
 `/model` with no argument prints the current model's card: family, parameter
 count, quantization, maximum context, capabilities, the model's own default
@@ -161,6 +161,27 @@ panel (⚙) edits this session's settings, including a multi-line editor for
 its system prompt. Right-click selected text in the transcript to reply
 quoting it, start a new session from it, or copy it. Builds without the
 feature stay terminal-only and small.
+
+### Images
+
+Attach images to a prompt with 📎 (the system's file dialog), by dropping
+them on the window, or by pasting: a screenshot or copied image, or image
+files copied in Finder or Explorer. PNG and JPEG are read. They show above the
+input, where ✕ drops one, and go with the next prompt; a prompt can be images
+alone. Images bigger than 1568px on a side are shrunk first, since models scale
+them down anyway, and photos stay JPEG. In the terminal, `/image <path>`
+attaches a file to the next prompt (`/image` lists them, `/image clear` drops
+them).
+
+Only models with the `vision` capability can read images (the picker's tooltip
+lists each model's capabilities). If the one in use can't, the window warns
+above the input and offers the installed models that can, one click to switch,
+or a small one to pull when none is installed; the terminal says the same when
+you attach. Sent anyway, the prompt goes as text alone and a notice says so;
+the images stay in the history, so `⟳ Retry with model` can send them again to
+one that reads them. Edit, retry and branch bring a prompt's images back with
+its text. Each image counts as about 1,000 tokens of context, and images are
+kept in the session file.
 
 ### Reading aloud
 
@@ -242,6 +263,11 @@ The model's sampling defaults from Ollama (`temperature`, `top_k`, `stop`, ...)
 are applied, and `[options]` overrides them. `num_ctx` becomes the server's
 context size. `llama_server` names the program (default `llama-server` on
 PATH) and `llama_args` adds arguments, e.g. `["--n-gpu-layers", "20"]`.
+
+Images need the model's vision projector as a separate file, which is how
+Ollama stores many vision models (`llava`, `gemma3`); shuttle passes it to
+llama-server as `--mmproj`. A model whose vision is built into its one file
+for Ollama's own engine shows no `vision` capability here.
 
 Some models Ollama ships in a form only Ollama can read (`qwen3.5` at the
 time of writing); llama-server then fails to load them and shuttle says so. A
