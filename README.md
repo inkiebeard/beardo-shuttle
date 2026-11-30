@@ -139,6 +139,12 @@ shortcuts and taskbar pins at it. The setup script adds a Start menu entry for
 it. Since there's no terminal to show them, its start-up errors go to `gui.log`
 in shuttle's data directory.
 
+On macOS the setup script makes `~/Applications/Shuttle.app` instead, which
+opens the window from Spotlight, Launchpad or the Dock with no Terminal beside
+it. It takes `PATH` from your login shell, so `run_command` finds the same
+programs it would in a terminal, and sends start-up errors to the same
+`gui.log`. Re-running the setup script refreshes it.
+
 The window reopens the session it last had open; `-s <name>` opens another. (The
 REPL always starts in `default` unless given `-s`.)
 

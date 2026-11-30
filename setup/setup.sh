@@ -290,6 +290,71 @@ find_shuttle() {
     return 1
 }
 
+# A Shuttle.app in ~/Applications, so the window can be opened from
+# Spotlight, Launchpad or the Dock with no terminal beside it (the macOS
+# counterpart of setup.ps1's Start menu entry). Rewritten on every run, so
+# it follows the shuttle that was just installed.
+install_mac_app() {
+    app="$HOME/Applications/Shuttle.app"
+    note "adding $app"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" || { fail "could not create $app"; return; }
+
+    cat >"$app/Contents/Info.plist" <<EOF || { fail "could not write $app"; return; }
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Shuttle</string>
+    <key>CFBundleDisplayName</key><string>Shuttle</string>
+    <key>CFBundleIdentifier</key><string>com.beardo.shuttle</string>
+    <key>CFBundleExecutable</key><string>shuttle-gui</string>
+    <key>CFBundleIconFile</key><string>shuttle</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+EOF
+
+    # Apps opened from Finder get only /usr/bin:/bin:/usr/sbin:/sbin, which
+    # would leave run_command without Homebrew or ~/.local/bin; take PATH
+    # from the user's login shell instead. exec keeps one process, so the
+    # Dock icon belongs to shuttle itself.
+    cat >"$app/Contents/MacOS/shuttle-gui" <<EOF || { fail "could not write $app"; return; }
+#!/bin/sh
+# Written by beardo-shuttle's setup/setup.sh; re-run it to refresh.
+login_path=\$("\${SHELL:-/bin/zsh}" -lc 'printf "\\n%s\\n" "\$PATH"' 2>/dev/null </dev/null | tail -n 1)
+PATH="\${login_path:-\$PATH}:\$HOME/.local/bin:\${CARGO_HOME:-\$HOME/.cargo}/bin:/opt/homebrew/bin:/usr/local/bin"
+export PATH
+shuttle='$SHUTTLE'
+[ -x "\$shuttle" ] || shuttle=\$(command -v shuttle) || shuttle=shuttle
+log="\$HOME/Library/Application Support/beardo-shuttle"
+mkdir -p "\$log"
+cd "\$HOME" || exit 1
+exec "\$shuttle" --gui "\$@" </dev/null >/dev/null 2>"\$log/gui.log"
+EOF
+    chmod +x "$app/Contents/MacOS/shuttle-gui"
+
+    # The icon, from the repo's PNG, with the tools every Mac has.
+    icon="$REPO/assets/icon.png"
+    if [ -f "$icon" ] && set_dir=$(mktemp -d); then
+        iconset="$set_dir/shuttle.iconset" icon_ok=1
+        mkdir "$iconset" || icon_ok=0
+        for s in 16 32 128 256; do
+            [ "$icon_ok" = 1 ] || break
+            sips -z $s $s "$icon" --out "$iconset/icon_${s}x${s}.png" >/dev/null &&
+                sips -z $((s * 2)) $((s * 2)) "$icon" --out "$iconset/icon_${s}x${s}@2x.png" >/dev/null ||
+                icon_ok=0
+        done
+        [ "$icon_ok" = 1 ] && iconutil -c icns "$iconset" -o "$app/Contents/Resources/shuttle.icns" ||
+            problem "could not make Shuttle.app's icon; it will have the generic one"
+        rm -rf "$set_dir"
+    fi
+    # Let Finder and Spotlight see the new icon and contents.
+    touch "$app"
+}
+
 # ---------------------------------------------------------------- Piper
 
 install_piper() {
@@ -426,6 +491,7 @@ if find_shuttle; then
     [ -f "$CONFIG" ] || "$SHUTTLE" init
     "$SHUTTLE" say --voices
     "$SHUTTLE" models
+    [ "$OS" = macos ] && install_mac_app
 fi
 
 echo
