@@ -1,6 +1,6 @@
 [package]
 name = "beardo-shuttle"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Lightweight terminal <-> local model shuttle (Ollama or llama.cpp) with tools, MCP and session memory"
 
