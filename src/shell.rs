@@ -3,6 +3,7 @@
 //! back lines of text for the front end to show rather than printing them.
 
 use crate::agent::Agent;
+use crate::aliases::{self, Aliases};
 use crate::config::{self, Config, Overrides};
 use crate::backend::{self, Backend};
 use crate::ollama::{same_model, Message};
@@ -26,6 +27,9 @@ pub const HELP: &str = "\
 /image             list what's attached · /image clear drops it all
 /pull <model>      download a model, e.g. qwen3:4b or hf.co/<user>/<repo>:<quant>
 /remove <model>    delete an installed model from disk
+/alias <name>      give the current model a short name to use in place of its
+                   own (/alias <model> <name> for another; /alias lists them)
+/unalias <name>    drop an alias
 /tools             list registered tools
 /config            show the settings in effect
 /set               list this session's settings
@@ -273,6 +277,7 @@ impl Shell {
     /// Use another model from now on, in this session. Fails, changing
     /// nothing, if the backend doesn't have it.
     pub async fn switch_model(&mut self, name: &str) -> Result<Lines> {
+        let name = &aliases::resolve(name);
         let card = self.agent.client.show(name).await?;
         let mut lines = Lines::new();
         if !card.supports_tools() && !self.agent.registry.names().is_empty() {
@@ -290,12 +295,30 @@ impl Shell {
 
     /// Delete an installed model other than the one in use.
     async fn remove_model(&self, name: &str) -> Result<()> {
+        let name = &aliases::resolve(name);
         if same_model(name, &self.agent.config.model) {
             anyhow::bail!("can't remove the model in use; switch to another first");
         }
         self.agent.client.remove(name).await?;
         self.agent.forget_models();
+        let mut aliases = Aliases::load()?;
+        if aliases.forget(name) {
+            aliases.save()?;
+        }
         Ok(())
+    }
+
+    /// Give an installed model a short name.
+    async fn alias_model(&self, model: &str, alias: &str) -> Result<Lines> {
+        let mut aliases = Aliases::load()?;
+        let model = aliases.resolve(model).to_string();
+        self.agent.client.show(&model).await?;
+        if let Some(m) = self.agent.client.list_models().await?.iter().find(|m| same_model(m, alias)) {
+            anyhow::bail!("`{alias}` is the name of an installed model ({m})");
+        }
+        aliases.set(&model, alias)?;
+        aliases.save()?;
+        Ok(say(Tone::Normal, format!("{alias} = {model}")))
     }
 
     /// Drop prompt `n` (the last if None) and everything after it, switching
@@ -430,6 +453,26 @@ impl Shell {
                 self.remove_model(name).await?;
                 return Ok(Outcome::ModelsChanged(say(Tone::Normal, format!("removed {name}"))));
             }
+            ("alias", None) => {
+                let aliases = Aliases::load()?;
+                let lines: Lines = aliases.iter().map(|(alias, model)| (Tone::Normal, format!("{alias} = {model}"))).collect();
+                if lines.is_empty() { say(Tone::Dim, "no aliases; /alias <name> gives the current model one") } else { lines }
+            }
+            ("alias", Some(args)) => match args.split_whitespace().collect::<Vec<_>>()[..] {
+                [alias] => self.alias_model(&self.agent.config.model, alias).await?,
+                [model, alias] => self.alias_model(model, alias).await?,
+                _ => say(Tone::Error, "usage: /alias <name> or /alias <model> <name>"),
+            },
+            ("unalias", None) => say(Tone::Error, "usage: /unalias <name>"),
+            ("unalias", Some(name)) => {
+                let mut aliases = Aliases::load()?;
+                let model = aliases.resolve(name).to_string();
+                if !aliases.forget(&model) {
+                    anyhow::bail!("no alias `{name}`; /alias lists them");
+                }
+                aliases.save()?;
+                say(Tone::Normal, format!("{model} has no alias now"))
+            }
             ("rewind", None) => self.prompt_list(),
             ("rewind", Some(arg)) => {
                 let (prompt, notes) = self.rewind(Some(prompt_number(arg)?), None, None).await?;
@@ -563,6 +606,9 @@ async fn model_card(client: &dyn Backend, model: &str) -> Result<Lines> {
     let card = client.show(model).await?;
     let mut lines = say(Tone::Accent, model);
     let mut row = |k: &str, v: String| lines.push((Tone::Normal, format!("  {k:<16} {v}")));
+    if let Some(alias) = Aliases::load().unwrap_or_default().of(model) {
+        row("alias", alias.to_string());
+    }
     row("family", card.details.family.clone());
     row("parameters", card.details.parameter_size.clone());
     row("quantization", card.details.quantization_level.clone());
@@ -586,6 +632,7 @@ async fn model_card(client: &dyn Backend, model: &str) -> Result<Lines> {
 
 /// Every installed model with its capabilities; `*` marks the current one.
 pub async fn model_list(client: &dyn Backend, current: &str) -> Result<Lines> {
+    let aliases = Aliases::load().unwrap_or_default();
     Ok(client
         .list_cards()
         .await?
@@ -595,7 +642,8 @@ pub async fn model_list(client: &dyn Backend, current: &str) -> Result<Lines> {
             let caps = card.notable_capabilities();
             let caps = if caps.is_empty() { "-".to_string() } else { caps.join(", ") };
             let marker = if current { "*" } else { " " };
-            let line = format!("{marker} {:<52} {:>7}  {caps}", card.name, card.details.parameter_size);
+            let alias = aliases.of(&card.name).map(|a| format!("  (alias {a})")).unwrap_or_default();
+            let line = format!("{marker} {:<52} {:>7}  {caps}{alias}", card.name, card.details.parameter_size);
             (if current { Tone::Accent } else { Tone::Normal }, line)
         })
         .collect())
@@ -611,5 +659,72 @@ fn flatten(prefix: &str, value: &serde_json::Value, out: &mut Vec<(String, serde
             }
         }
         _ => out.push((prefix.to_string(), value.clone())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// An Ollama with two models that only notes what it is asked to delete.
+    fn fake_ollama() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        let deleted = Arc::new(Mutex::new(vec![]));
+        let log = deleted.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut raw = vec![];
+                let mut buf = [0; 4096];
+                // Headers, then as much body as they promise.
+                let (head, body) = loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let length = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length: ")?.parse().ok());
+                    if body.len() >= length.unwrap_or(0) {
+                        break (head.to_string(), body.to_string());
+                    }
+                };
+                let reply = if head.starts_with("GET /api/tags") {
+                    r#"{"models":[{"name":"hf.co/u/Long-GGUF:Q4"},{"name":"phi3:mini"}]}"#
+                } else {
+                    "{}"
+                };
+                if head.starts_with("DELETE /api/delete") {
+                    log.lock().unwrap().push(body);
+                }
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{reply}", reply.len());
+            }
+        });
+        (host, deleted)
+    }
+
+    #[tokio::test]
+    async fn an_alias_stands_for_its_model_until_the_model_is_removed() {
+        let (host, deleted) = fake_ollama();
+        let config = Config { model: "phi3:mini".into(), host, ..Config::default() };
+        let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let agent = Agent::new(backend::make(&config).unwrap(), Registry { tools: vec![] }, config.clone(), events);
+        let mut shell = Shell::new(agent, Session::new("alias-test", "phi3:mini", "sys"), config, Overrides::default(), true);
+        let mut run = async |cmd: &str| match shell.command(cmd).await {
+            Outcome::Show(lines) | Outcome::ModelsChanged(lines) => (lines[0].0 != Tone::Error, shell.agent.config.model.clone()),
+            _ => panic!("{cmd}"),
+        };
+        let long = "hf.co/u/Long-GGUF:Q4".to_string();
+        assert!(!run("alias hf.co/u/Long-GGUF:Q4 phi3:mini").await.0);
+        assert!(run("alias hf.co/u/Long-GGUF:Q4 long").await.0);
+        assert_eq!(run("model long").await, (true, long.clone()));
+        // In use, whatever it is called.
+        assert!(!run("remove long").await.0);
+        assert!(deleted.lock().unwrap().is_empty());
+        run("model phi3:mini").await;
+        assert!(run("remove long").await.0);
+        assert_eq!(*deleted.lock().unwrap(), [format!(r#"{{"model":"{long}"}}"#)]);
+        assert!(!run("unalias long").await.0, "gone with its model");
     }
 }

@@ -83,7 +83,7 @@ shuttle --no-think "..."                         # disable the thinking phase (f
 shuttle sessions | rename <old> <new> | forget <name> | models | pull <model> | init
 ```
 
-REPL commands: `/help /clear /compact /rewind /retry /branch /model /pull /remove /image <path> /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /rename <new> /forget <name> /quit`.
+REPL commands: `/help /clear /compact /rewind /retry /branch /model /pull /remove /alias /unalias /image <path> /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /rename <new> /forget <name> /quit`.
 
 `/model` with no argument prints the current model's card: family, parameter
 count, quantization, maximum context, capabilities, the model's own default
@@ -100,6 +100,13 @@ model list starts the command in the input. Downloads go through Ollama, so
 it must be running to pull, even with the llama.cpp backend; once pulled, a
 model works with either backend and needs no network. `/remove <model>` deletes
 one from disk, also through Ollama; the model in use can't be removed.
+
+`/alias <name>` gives the current model a short name, and
+`/alias <model> <name>` another one, so `hf.co/someone/Long-Model-GGUF:Q4_K_M`
+can be `long`. An alias works wherever a model is chosen (`/model long`,
+`-m long`, `model = "long"` in the config) and the window shows it in place of
+the full name. `/alias` lists them and `/unalias <name>` drops one. They belong
+to shuttle, so Ollama doesn't see them.
 
 While the model is working you can keep typing: each line you enter is queued
 (shown as `⏳ queued: …`) and runs in order once the current turn finishes.

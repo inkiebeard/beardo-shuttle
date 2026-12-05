@@ -139,6 +139,8 @@ struct Snapshot {
     sessions: Vec<(String, String)>,
     /// How replies are read aloud.
     tts: crate::config::TtsConfig,
+    /// Short names for models, shown in place of their own.
+    aliases: crate::aliases::Aliases,
 }
 
 impl Snapshot {
@@ -156,6 +158,7 @@ impl Snapshot {
             settings: shell.settings(),
             sessions: sessions.into_iter().map(|(t, n)| (n, t.with_timezone(&chrono::Local).format("%b %d %H:%M").to_string())).collect(),
             tts: shell.agent.config.tts.clone(),
+            aliases: crate::aliases::Aliases::load().unwrap_or_default(),
         }
     }
 }
@@ -165,6 +168,14 @@ struct ModelRow {
     size: String,
     capabilities: String,
     vision: bool,
+}
+
+impl ModelRow {
+    /// Its full name and what it can do, for a tooltip.
+    fn about(&self) -> String {
+        let capabilities = if self.capabilities.is_empty() { "no notable capabilities" } else { &self.capabilities };
+        format!("{}\n{capabilities}", self.name)
+    }
 }
 
 async fn worker(
@@ -1081,7 +1092,7 @@ impl App {
         let mut pull = false;
         ui.add_enabled_ui(self.state.busy.is_none(), |ui| {
             egui::ComboBox::from_id_salt("model")
-                .selected_text(RichText::new(&current).color(USER_COLOR))
+                .selected_text(RichText::new(self.state.snapshot.aliases.label(&current)).color(USER_COLOR))
                 .height(420.0)
                 .show_ui(ui, |ui| match &self.state.models {
                     None => {
@@ -1094,9 +1105,8 @@ impl App {
                     Some(Ok(models)) => {
                         for m in models {
                             let selected = crate::ollama::same_model(&m.name, &current);
-                            let text = format!("{}  {}", m.name, m.size);
-                            let hover = if m.capabilities.is_empty() { "no notable capabilities".to_string() } else { m.capabilities.clone() };
-                            if ui.selectable_label(selected, text).on_hover_text(hover).clicked() && !selected {
+                            let text = format!("{}  {}", self.state.snapshot.aliases.label(&m.name), m.size);
+                            if ui.selectable_label(selected, text).on_hover_text(m.about()).clicked() && !selected {
                                 chosen = Some(m.name.clone());
                             }
                         }
@@ -1715,9 +1725,11 @@ impl App {
     /// The model in use can't read images: say so, and offer the installed
     /// models that can, or one to pull.
     fn vision_warning(&mut self, ui: &mut egui::Ui) {
-        let model = self.state.snapshot.model.clone();
+        // Commands take aliases, so a label serves as the name too.
+        let aliases = &self.state.snapshot.aliases;
+        let model = aliases.label(&self.state.snapshot.model).to_string();
         let able: Vec<String> = match &self.state.models {
-            Some(Ok(rows)) => rows.iter().filter(|r| r.vision).map(|r| r.name.clone()).collect(),
+            Some(Ok(rows)) => rows.iter().filter(|r| r.vision).map(|r| aliases.label(&r.name).to_string()).collect(),
             _ => vec![],
         };
         let idle = self.state.busy.is_none();
@@ -1848,11 +1860,13 @@ fn draw_transcript(ui: &mut egui::Ui, state: &mut State, viewport: egui::Rect) {
     let always = state.entries.len().saturating_sub(2);
     let mut heights = std::mem::take(&mut state.heights);
     let idle = state.busy.is_none();
+    // Retrying takes aliases, so a label serves as the name too.
+    let aliases = &state.snapshot.aliases;
     let models: Vec<String> = match &state.models {
-        Some(Ok(rows)) => rows.iter().map(|r| r.name.clone()).collect(),
+        Some(Ok(rows)) => rows.iter().map(|r| aliases.label(&r.name).to_string()).collect(),
         _ => vec![],
     };
-    let current = state.snapshot.model.clone();
+    let current = aliases.label(&state.snapshot.model).to_string();
     // Prompts are numbered as the session numbers them. Commands typed here
     // show in the transcript too, but are not part of its history.
     let mut prompt_no = 0;

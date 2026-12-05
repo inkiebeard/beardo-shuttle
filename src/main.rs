@@ -1,4 +1,5 @@
 mod agent;
+mod aliases;
 mod backend;
 mod config;
 mod events;
@@ -100,8 +101,10 @@ enum Cmd {
 // stack. The window needs this runtime to be multi-threaded (see gui::run).
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     let mut base = Config::load()?;
+    cli.model = cli.model.map(|m| aliases::resolve(&m));
+    base.model = aliases::resolve(&base.model);
     if let Some(m) = &cli.model { base.model = m.clone(); }
     let cli_settings = launch_settings(&cli);
     let (config, _) = base.with_overrides(&cli_settings);
@@ -347,7 +350,7 @@ impl Repl {
     async fn run(&mut self) -> Result<()> {
         eprintln!(
             "shuttle · {} · session `{}` · {} msgs · /help for commands",
-            self.shell.agent.config.model,
+            aliases::Aliases::load().unwrap_or_default().label(&self.shell.agent.config.model),
             self.shell.session.name,
             self.shell.session.messages.len().saturating_sub(1)
         );
