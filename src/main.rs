@@ -468,7 +468,7 @@ impl Repl {
         let Some(outcome) = cancellable(self.shell.command(cmd)).await else { return Ok(Flow::Continue) };
         match outcome {
             Outcome::Quit => return Ok(Flow::Quit),
-            Outcome::Show(lines) => print_lines(&lines),
+            Outcome::Show(lines) | Outcome::ModelsChanged(lines) => print_lines(&lines),
             Outcome::Cleared => println!("cleared"),
             Outcome::Opened(notes) => {
                 print_lines(&notes);

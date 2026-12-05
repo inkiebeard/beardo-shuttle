@@ -11,7 +11,7 @@ use crate::backend::Backend;
 use crate::config::{Config, LoraConfig};
 use crate::events::{Event, Events};
 use crate::repeat::LoopGuard;
-use crate::ollama::{ChatOptions, FunctionCall, Message, ModelCard, ModelDetails, Role, RunningModel, ToolCall};
+use crate::ollama::{same_model, ChatOptions, FunctionCall, Message, ModelCard, ModelDetails, Role, RunningModel, ToolCall};
 use crate::{gguf, store};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
@@ -554,6 +554,24 @@ impl Backend for LlamaCpp {
         self.ollama.pull_model(model, events).await.map_err(|e| {
             if e.to_string().contains("cannot reach ollama") {
                 e.context("pulling uses Ollama's server: start Ollama (llama-server then runs what it downloads)")
+            } else {
+                e
+            }
+        })
+    }
+
+    /// Removed by Ollama's server too, which knows the files models share.
+    async fn remove(&self, model: &str) -> Result<()> {
+        // A llama-server still running it would hold its file open.
+        let mut slot = self.server.lock().await;
+        if slot.as_ref().is_some_and(|s| same_model(&s.model, model)) {
+            if let Some(mut old) = slot.take() {
+                let _ = old.child.kill().await;
+            }
+        }
+        self.ollama.remove_model(model).await.map_err(|e| {
+            if e.to_string().contains("cannot reach ollama") {
+                e.context("removing a model uses Ollama's server: start Ollama")
             } else {
                 e
             }

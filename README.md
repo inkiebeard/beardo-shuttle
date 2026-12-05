@@ -83,7 +83,7 @@ shuttle --no-think "..."                         # disable the thinking phase (f
 shuttle sessions | rename <old> <new> | forget <name> | models | pull <model> | init
 ```
 
-REPL commands: `/help /clear /compact /rewind /retry /branch /model /pull /image <path> /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /rename <new> /forget <name> /quit`.
+REPL commands: `/help /clear /compact /rewind /retry /branch /model /pull /remove /image <path> /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /rename <new> /forget <name> /quit`.
 
 `/model` with no argument prints the current model's card: family, parameter
 count, quantization, maximum context, capabilities, the model's own default
@@ -98,7 +98,8 @@ Ctrl-C (Stop in the window) stops it; pulling the same model again resumes
 where it left off. In the window, **⬇ pull a model…** at the bottom of the
 model list starts the command in the input. Downloads go through Ollama, so
 it must be running to pull, even with the llama.cpp backend; once pulled, a
-model works with either backend and needs no network.
+model works with either backend and needs no network. `/remove <model>` deletes
+one from disk, also through Ollama; the model in use can't be removed.
 
 While the model is working you can keep typing: each line you enter is queued
 (shown as `⏳ queued: …`) and runs in order once the current turn finishes.

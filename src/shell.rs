@@ -25,6 +25,7 @@ pub const HELP: &str = "\
 /image <path>      attach a PNG or JPEG to your next prompt
 /image             list what's attached · /image clear drops it all
 /pull <model>      download a model, e.g. qwen3:4b or hf.co/<user>/<repo>:<quant>
+/remove <model>    delete an installed model from disk
 /tools             list registered tools
 /config            show the settings in effect
 /set               list this session's settings
@@ -85,6 +86,8 @@ pub enum Outcome {
     /// Download a model. The front end runs `pull`, since its progress
     /// streams through events like a reply.
     Pull(String),
+    /// The installed models changed: what to show, as for `Show`.
+    ModelsChanged(Lines),
     Quit,
 }
 
@@ -285,6 +288,16 @@ impl Shell {
         Ok(lines)
     }
 
+    /// Delete an installed model other than the one in use.
+    async fn remove_model(&self, name: &str) -> Result<()> {
+        if same_model(name, &self.agent.config.model) {
+            anyhow::bail!("can't remove the model in use; switch to another first");
+        }
+        self.agent.client.remove(name).await?;
+        self.agent.forget_models();
+        Ok(())
+    }
+
     /// Drop prompt `n` (the last if None) and everything after it, switching
     /// to `model` first if one is given. Returns the prompt's text. Checks
     /// everything before changing anything: a bad number, a stale `expect`
@@ -412,6 +425,11 @@ impl Shell {
             ("image", Some(path)) => self.attach(path).await?,
             ("pull", None) => say(Tone::Error, "usage: /pull <model>, e.g. /pull qwen3:4b or /pull hf.co/<user>/<repo>:<quant>"),
             ("pull", Some(name)) => return Ok(Outcome::Pull(name.to_string())),
+            ("remove", None) => say(Tone::Error, "usage: /remove <model>; /model --list lists them"),
+            ("remove", Some(name)) => {
+                self.remove_model(name).await?;
+                return Ok(Outcome::ModelsChanged(say(Tone::Normal, format!("removed {name}"))));
+            }
             ("rewind", None) => self.prompt_list(),
             ("rewind", Some(arg)) => {
                 let (prompt, notes) = self.rewind(Some(prompt_number(arg)?), None, None).await?;

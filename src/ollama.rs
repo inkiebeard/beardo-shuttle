@@ -254,6 +254,26 @@ impl Client {
         }
         bail!("ollama stopped before the pull of {model} finished; pulling again resumes it")
     }
+
+    /// Delete a model from Ollama's store.
+    pub async fn remove_model(&self, model: &str) -> Result<()> {
+        let resp = self
+            .http
+            .delete(format!("{}/api/delete", self.host))
+            .json(&serde_json::json!({ "model": model }))
+            .send()
+            .await
+            .map_err(|e| self.explain(e))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            bail!("model `{model}` not found");
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("ollama returned {status}: {body}");
+        }
+        Ok(())
+    }
 }
 
 /// A pull's overall progress. Ollama reports each part of a model (its
@@ -343,6 +363,10 @@ fn pull_error(model: &str, message: &str) -> String {
 impl Backend for Client {
     async fn pull(&self, model: &str, events: &Events) -> Result<()> {
         self.pull_model(model, events).await
+    }
+
+    async fn remove(&self, model: &str) -> Result<()> {
+        self.remove_model(model).await
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {

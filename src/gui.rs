@@ -194,6 +194,10 @@ async fn worker(
             }
             Request::Command { cmd, quiet } => match shell.command(&cmd).await {
                 Outcome::Show(lines) => Done::Output { lines, quiet },
+                Outcome::ModelsChanged(lines) => {
+                    let _ = updates.send(Update::Models(model_rows(&shell).await));
+                    Done::Output { lines, quiet }
+                }
                 Outcome::Cleared => Done::Cleared,
                 Outcome::Opened(notes) => Done::Opened { entries: transcript_from(&shell.session), notes },
                 Outcome::Quit => Done::Quit,

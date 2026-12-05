@@ -251,6 +251,9 @@ mod tests {
         async fn pull(&self, _: &str, _: &Events) -> Result<()> {
             Ok(())
         }
+        async fn remove(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
     }
 
     /// A backend whose model `seeing` reads images; it records the
@@ -275,6 +278,9 @@ mod tests {
             Ok(Message::new(Role::Assistant, "ok"))
         }
         async fn pull(&self, _: &str, _: &Events) -> Result<()> {
+            Ok(())
+        }
+        async fn remove(&self, _: &str) -> Result<()> {
             Ok(())
         }
     }

@@ -35,6 +35,9 @@ pub trait Backend: Send + Sync {
     /// `hf.co/<user>/<repo>:<quant>`), reporting progress through `events`.
     async fn pull(&self, model: &str, events: &Events) -> Result<()>;
 
+    /// Delete an installed model from disk.
+    async fn remove(&self, model: &str) -> Result<()>;
+
     /// Every available model with its details, fetched concurrently.
     async fn list_cards(&self) -> Result<Vec<ModelCard>> {
         let names = self.list_models().await?;
