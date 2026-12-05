@@ -7,6 +7,7 @@
 //! tool approvals through the event's channel.
 
 mod attach;
+mod sidebar;
 
 use crate::events::Event;
 use crate::markdown::parse::{LineKind, Parser, Piece, Style, Table, Word};
@@ -44,7 +45,7 @@ pub fn run(shell: Shell, events: mpsc::UnboundedReceiver<Event>) -> Result<()> {
         show_thinking: shell.agent.config.show_thinking,
         snapshot: Snapshot::of(&shell),
         focus_input: true,
-        show_sessions: true,
+        show_sidebar: true,
         ..Default::default()
     };
     let runtime = tokio::runtime::Handle::current();
@@ -67,7 +68,7 @@ pub fn run(shell: Shell, events: mpsc::UnboundedReceiver<Event>) -> Result<()> {
                 runtime.spawn(worker(shell, request_rx, cancel_rx, updates_tx, cc.egui_ctx.clone()));
                 let _ = requests.send(Request::ListModels);
                 let speaker = crate::tts::Speaker::new();
-                Ok(Box::new(App { state: app_state, events, updates, requests, cancel, grab, speaker }))
+                Ok(Box::new(App { state: app_state, events, updates, requests, cancel, grab, speaker, sidebar: sidebar::drawers() }))
             }),
         )
     })
@@ -504,14 +505,8 @@ struct State {
     focus_input: bool,
     /// /quit was run; close the window.
     quit: bool,
-    show_sessions: bool,
+    show_sidebar: bool,
     show_settings: bool,
-    new_session: String,
-    /// A session the user asked to delete, awaiting confirmation.
-    confirm_forget: Option<String>,
-    /// A session being renamed in the sidebar: its name, and the new name
-    /// as typed so far.
-    renaming: Option<(String, String)>,
     /// Text being typed into settings fields, by key.
     edits: HashMap<String, String>,
     /// The settings field that has focus, kept across snapshots.
@@ -585,6 +580,8 @@ struct App {
     grab: SelectionGrab,
     /// Reads replies aloud.
     speaker: crate::tts::Speaker,
+    /// The left sidebar's drawers, top to bottom.
+    sidebar: Vec<sidebar::Slot>,
 }
 
 /// Captures the transcript's selected text. egui only assembles a label
@@ -935,8 +932,8 @@ impl eframe::App for App {
         if !self.state.attachments.is_empty() {
             egui::Panel::bottom("attachments").resizable(false).show(ui, |ui| self.attachments_bar(ui));
         }
-        if self.state.show_sessions {
-            egui::Panel::left("sessions").default_size(200.0).size_range(140.0..=360.0).show(ui, |ui| self.sessions_panel(ui));
+        if self.state.show_sidebar {
+            egui::Panel::left("sidebar").default_size(220.0).size_range(140.0..=420.0).show(ui, |ui| self.sidebar(ui));
         }
         if self.state.show_settings {
             egui::Panel::right("settings").default_size(340.0).size_range(240.0..=560.0).show(ui, |ui| self.settings_panel(ui));
@@ -991,7 +988,7 @@ impl App {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.toggle_value(&mut self.state.show_sessions, "☰").on_hover_text("Sessions");
+            ui.toggle_value(&mut self.state.show_sidebar, "☰").on_hover_text("Sidebar: sessions, models");
             ui.label(RichText::new("shuttle").strong());
             ui.label(RichText::new(format!("· {} ·", self.state.snapshot.session)).weak());
             self.model_picker(ui);
@@ -1085,6 +1082,11 @@ impl App {
         self.state.focus_input = true;
     }
 
+    fn refresh_models(&mut self) {
+        self.state.models = None;
+        let _ = self.requests.send(Request::ListModels);
+    }
+
     fn model_picker(&mut self, ui: &mut egui::Ui) {
         let current = self.state.snapshot.model.clone();
         let mut chosen = None;
@@ -1120,8 +1122,7 @@ impl App {
                 });
         });
         if refresh {
-            self.state.models = None;
-            let _ = self.requests.send(Request::ListModels);
+            self.refresh_models();
         }
         if pull {
             // Started in the input, to name the model and press Enter.
@@ -1132,109 +1133,6 @@ impl App {
         if let Some(name) = chosen {
             self.state.input = format!("/model {name}");
             self.send();
-        }
-    }
-
-    fn sessions_panel(&mut self, ui: &mut egui::Ui) {
-        let idle = self.state.busy.is_none();
-        ui.add_space(4.0);
-        ui.label(RichText::new("Sessions").strong());
-        ui.add_enabled_ui(idle, |ui| {
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.state.new_session)
-                    .hint_text("new session name, Enter")
-                    .desired_width(f32::INFINITY),
-            );
-            let name = self.state.new_session.trim().to_string();
-            if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !name.is_empty() {
-                self.state.new_session.clear();
-                self.quiet(format!("session {name}"));
-            }
-        });
-        ui.add_space(4.0);
-        if let Some(name) = self.state.confirm_forget.clone() {
-            Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
-                ui.label(format!("Delete `{name}`? This can't be undone."));
-                ui.horizontal(|ui| {
-                    if ui.button("Delete").clicked() {
-                        self.state.confirm_forget = None;
-                        self.state.input = format!("/forget {name}");
-                        self.send();
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.state.confirm_forget = None;
-                    }
-                });
-            });
-        }
-        ui.separator();
-        let mut open = None;
-        let mut forget = None;
-        let mut renaming = self.state.renaming.take();
-        let mut rename = None;
-        let sessions = &self.state.snapshot.sessions;
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for (name, updated) in sessions {
-                let current = *name == self.state.snapshot.session;
-                if let Some((old, typed)) = renaming.as_mut().filter(|(old, _)| old == name) {
-                    // Edited in place: Enter renames, Esc or clicking away
-                    // leaves it as it was.
-                    let edit = ui.add(egui::TextEdit::singleline(typed).desired_width(f32::INFINITY));
-                    // Checked as it is typed, so a bad name is caught here
-                    // rather than failing once sent.
-                    let new = typed.trim().to_string();
-                    let problem = if new == *old {
-                        None
-                    } else if let Err(e) = crate::session::check_name(&new) {
-                        Some(e.to_string())
-                    } else if sessions.iter().any(|(n, _)| n.eq_ignore_ascii_case(&new) && n != old) {
-                        Some(format!("`{new}` is taken"))
-                    } else {
-                        None
-                    };
-                    if let Some(problem) = &problem {
-                        ui.label(RichText::new(problem).small().color(ui.visuals().error_fg_color));
-                    }
-                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if enter && problem.is_some() {
-                        // Stay open to fix it; focus returns next frame.
-                    } else if edit.lost_focus() {
-                        if enter && new != *old {
-                            rename = Some((old.clone(), new));
-                        }
-                        renaming = None;
-                    } else if !edit.has_focus() {
-                        edit.request_focus();
-                    }
-                    continue;
-                }
-                let response = ui
-                    .add_enabled(idle || current, egui::Button::selectable(current, name.as_str()))
-                    .on_hover_text(format!("last used {updated}"));
-                if response.clicked() && !current {
-                    open = Some(name.clone());
-                }
-                response.context_menu(|ui| {
-                    if ui.add_enabled(idle, egui::Button::new("Rename…")).clicked() {
-                        renaming = Some((name.clone(), name.clone()));
-                        ui.close();
-                    }
-                    if ui.add_enabled(!current && idle, egui::Button::new("Delete…")).clicked() {
-                        forget = Some(name.clone());
-                        ui.close();
-                    }
-                });
-            }
-        });
-        self.state.renaming = renaming;
-        if let Some(name) = open {
-            self.quiet(format!("session {name}"));
-        }
-        if let Some((old, new)) = rename {
-            self.quiet(format!("rename {old} {new}"));
-        }
-        if forget.is_some() {
-            self.state.confirm_forget = forget;
         }
     }
 

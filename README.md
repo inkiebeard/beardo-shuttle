@@ -163,8 +163,10 @@ Shift+Enter adds a line, and Esc (or Stop) cancels a turn. As in the terminal,
 messages entered while a turn runs are queued and sent in order after it. They
 are listed above the input, where ✎ takes one back to change it and ✕ drops it.
 Every slash command
-works as in the terminal. A sidebar (☰) lists sessions to switch between,
-create or delete; the model name in the top bar is a picker; and the settings
+works as in the terminal. The sidebar (☰) has drawers that open and close by
+their headers: **Sessions** to switch between, create, rename or delete, and
+**Models** to switch between or pull (right-click one to set its alias or remove
+it). The model name in the top bar is a picker too, and the settings
 panel (⚙) edits this session's settings, including a multi-line editor for
 its system prompt. Right-click selected text in the transcript to reply
 quoting it, start a new session from it, or copy it. Builds without the
