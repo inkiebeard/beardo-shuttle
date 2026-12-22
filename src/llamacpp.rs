@@ -334,7 +334,7 @@ fn configured_key(args: &[String]) -> Result<Option<String>> {
 
 /// 128 random bits as hex, from the OS-seeded keys std gives every
 /// `RandomState`; no crate needed for a key that lives as long as shuttle.
-fn random_key() -> String {
+pub fn random_key() -> String {
     use std::hash::{BuildHasher, Hasher};
     let half = |salt: u64| {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();

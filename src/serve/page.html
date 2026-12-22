@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<title>shuttle</title>
+<link rel="icon" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="stylesheet" href="/style.css">
+<script src="/markdown.js" defer></script>
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <button id="open-sessions" type="button" class="bare" aria-label="Sessions">☰</button>
+  <button id="open-models" type="button" class="bare titles" aria-label="Session and model">
+    <span id="session"></span><span id="model"></span>
+  </button>
+  <button id="open-settings" type="button" class="bare" aria-label="Settings">⚙</button>
+  <button id="padlock" type="button" class="bare" aria-label="Unlock">🔒</button>
+</header>
+<div id="unlocked" hidden>
+  <span>Unlocked <span id="left"></span></span>
+  <label><input id="auto" type="checkbox"> Stop asking</label>
+</div>
+<main id="log"></main>
+<footer>
+  <div id="queue"></div>
+  <div id="status" role="status"></div>
+  <div id="photos"></div>
+  <form id="form">
+    <button id="attach" type="button" class="bare" aria-label="Attach a photo">📎</button>
+    <textarea id="input" rows="1" placeholder="Ask, or /help" aria-label="Prompt"></textarea>
+    <button id="stop" type="button" hidden>Stop</button>
+    <button id="send" type="submit">Send</button>
+  </form>
+  <input id="files" type="file" accept="image/*" multiple hidden>
+</footer>
+
+<dialog id="sessions" aria-labelledby="sessions-title">
+  <div class="top"><h2 id="sessions-title">Sessions</h2><button type="button" class="bare close" aria-label="Close">✕</button></div>
+  <form id="new-session" class="row"><input id="new-name" placeholder="new-session-name" aria-label="New session's name" autocapitalize="off" autocomplete="off"><button>Open</button></form>
+  <div id="session-list" class="list"></div>
+</dialog>
+
+<dialog id="models" aria-labelledby="models-title">
+  <div class="top"><h2 id="models-title">Models</h2><button type="button" class="bare close" aria-label="Close">✕</button></div>
+  <div id="model-list" class="list"></div>
+  <form id="pull" class="row"><input id="pull-name" placeholder="qwen3:4b" aria-label="Model to download" autocapitalize="off" autocomplete="off"><button>Download</button></form>
+</dialog>
+
+<dialog id="unlock" aria-labelledby="unlock-title">
+  <div class="top"><h2 id="unlock-title">Unlock</h2><button type="button" class="bare close" aria-label="Close">✕</button></div>
+  <p id="unlock-text"></p>
+  <button id="get-code" type="button">Show a code on the computer</button>
+  <form id="add-passkey" class="row"><input id="code" inputmode="numeric" autocomplete="off" placeholder="1234 5678" aria-label="Code from the computer"><button>Add passkey</button></form>
+  <p id="unlock-problem" class="error"></p>
+</dialog>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <div class="top"><h2 id="settings-title">Settings</h2><button type="button" class="bare close" aria-label="Close">✕</button></div>
+  <label class="switch"><input id="auto-read" type="checkbox"> Read replies aloud on this device</label>
+  <div id="settings-locked"><p class="dim">The rest need the page unlocked.</p><button id="settings-unlock" type="button">Unlock</button></div>
+  <div id="settings-open" hidden>
+    <p class="dim">Changes apply to this session only. Ones marked • differ from the config file.</p>
+    <p id="settings-problem" class="error" role="alert"></p>
+    <div id="common"></div>
+    <details><summary>All settings</summary><div id="others"></div></details>
+    <form id="add-setting" class="row"><input id="add-key" placeholder="options.top_p" aria-label="Setting" autocapitalize="off" autocomplete="off"><input id="add-value" placeholder="value" aria-label="Value" autocapitalize="off" autocomplete="off"><button>Set</button></form>
+  </div>
+</dialog>
+</body>
+</html>

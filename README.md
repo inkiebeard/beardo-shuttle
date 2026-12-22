@@ -81,6 +81,7 @@ shuttle --no-tools "plain chat"
 shuttle -t "..."                                 # show the model's thinking as it streams
 shuttle --no-think "..."                         # disable the thinking phase (faster)
 shuttle sessions | rename <old> <new> | forget <name> | models | pull <model> | init
+shuttle serve                                    # a web page for your other devices (see below)
 ```
 
 REPL commands: `/help /clear /compact /rewind /retry /branch /model /pull /remove /alias /unalias /image <path> /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /rename <new> /forget <name> /quit`.
@@ -240,6 +241,85 @@ in use. Both need a build with the `gui` feature.
 
 Playback uses the system's default audio output. Building on Linux needs the
 ALSA development package (`libasound2-dev` or `alsa-lib-devel`).
+
+## From your other devices
+
+`shuttle serve` offers shuttle as a web page, so a phone or another computer on
+your [Tailscale](https://tailscale.com) network can use the models, files and
+commands of the machine it runs on:
+
+```bash
+cd ~/notes && shuttle serve                               # tools work in this folder
+tailscale serve --bg --https=8717 http://127.0.0.1:8717   # once: pass your tailnet on to it
+```
+
+The second command needs HTTPS certificates turned on for your tailnet (in
+Tailscale's admin console, under DNS). That puts the machine's full Tailscale
+name in public certificate logs, which shows the name but lets nobody in.
+Without certificates use `--http=8717`: everything works but unlocking (below),
+and Tailscale still encrypts the traffic, though browsers say "not secure".
+`shuttle serve` prints the right command, the address to open on your other
+devices, and another, holding a key, for a browser on the machine itself.
+
+Tailscale remembers its command, restarts included; the same one ending in
+`off` (`tailscale serve --https=8717 off`) undoes it, and has to come before
+changing from `--http` to `--https` on the same port. `--port` picks another
+port (change it in both). The page works only while `shuttle serve` runs and
+the machine is awake.
+
+The page does most of what the window does: formatted replies, sessions (☰),
+models (tap the name at the top), photos (📎), queued messages, and Copy, Edit,
+Retry and Branch on each prompt. Replies can be read aloud with the device's own
+voices; Piper isn't used. Tool calls show their arguments and diff with
+Approve/Deny buttons.
+
+A turn carries on if the phone locks or loses its connection, and the page
+catches up when it returns, with any approval still waiting. Every open page
+shows the same session: `remote` unless given `-s`. Avoid having one session
+open here and in a terminal or the window too, since the last to save wins.
+
+### Who can use it
+
+Anyone who can use the page can run commands on the machine, so:
+
+- It listens on 127.0.0.1 only. Nothing on your local network or the internet
+  can reach it except through Tailscale.
+- From the tailnet, only the Tailscale user the machine is signed in as gets
+  in. Other users, shared-in guests and tagged devices are refused, and so is
+  anything arriving through Tailscale Funnel, which is public. This trusts the
+  name Tailscale puts on each request; a program already running on the machine
+  could forge it, though such a program could as well run commands itself.
+- On the machine itself the page needs the key, which changes at every start.
+- Other web sites open in the same browser can't send it requests.
+- `-y` and `auto_approve` in the config are refused, and one in a session's
+  settings is ignored. Reads that don't normally ask still don't (see
+  [Safety](#safety)).
+
+### Unlocking
+
+Settings, the system prompt, pulling and removing models, deleting sessions and
+the commands that go with them need the page unlocked (🔒) with a passkey: your
+phone's fingerprint, face or PIN check. The first time on each device, the page
+asks for a code that shuttle shows in the terminal it runs in, so holding your
+unlocked phone isn't enough to add one. Phones and Macs work; a Windows PC may
+have to use your phone's passkey instead.
+
+It stays unlocked for 30 minutes at most. It locks sooner if the page goes out
+of sight, which happens when the screen locks but also when you switch to
+another app (a web page can't tell which), or if shuttle hasn't heard from it
+for 20 seconds. Only the page that unlocked is unlocked, and only one can be at
+a time. API keys are never shown, only whether they are set.
+
+**Stop asking** on an unlocked page lets tools run without approval. It is off
+at every unlock, ends when the page locks, and is never saved. It covers what
+that page sends and whatever is running when it is turned on; calls made after
+it ends wait for you again. A passkey proves who you are, not that the model's
+next command is a good idea: a file or web page it reads could still talk it
+into something, so turn this on only for work you'd trust with `-y`.
+
+`shuttle serve --forget-passkeys` removes every passkey, say for a lost phone
+(sign the phone out of Tailscale too). `/quit` and `/set auto_approve` never
+work on the page.
 
 ## Running models with llama.cpp
 

@@ -12,6 +12,7 @@ mod llamacpp;
 mod markdown;
 mod ollama;
 mod repeat;
+mod serve;
 mod session;
 mod shell;
 mod store;
@@ -83,6 +84,15 @@ enum Cmd {
     Init,
     /// Invoke one tool directly with JSON arguments, for testing
     Tool { name: String, args: Option<String> },
+    /// Serve a web page your other devices can use over Tailscale
+    Serve {
+        /// Port to listen on, on this machine only
+        #[arg(long, default_value_t = 8717)]
+        port: u16,
+        /// Remove every passkey that can unlock the page, then exit
+        #[arg(long)]
+        forget_passkeys: bool,
+    },
     /// Download a model, e.g. `qwen3:4b` or `hf.co/<user>/<repo>:<quant>`
     Pull { name: String },
     /// Read text aloud with Piper, as the window does (tts.* settings apply)
@@ -109,14 +119,23 @@ async fn main() -> Result<()> {
     let cli_settings = launch_settings(&cli);
     let (config, _) = base.with_overrides(&cli_settings);
 
-    if let Some(cmd) = cli.cmd {
-        return run_cmd(cmd, &config).await;
+    let serve = match cli.cmd {
+        Some(Cmd::Serve { forget_passkeys: true, .. }) => return serve::forget_passkeys(),
+        Some(Cmd::Serve { port, .. }) => Some(port),
+        Some(cmd) => return run_cmd(cmd, &config).await,
+        None => None,
+    };
+    if serve.is_some() && config.auto_approve {
+        // Every turn turns it off anyway (see serve.rs); say so up front.
+        anyhow::bail!("`shuttle serve` always asks before running tools; drop -y, or auto_approve from the config");
     }
 
     interrupt::spawn_watcher();
     let name = match &cli.session {
         Some(name) => name.clone(),
         None if cli.gui => session::last_in_window().unwrap_or_else(|| "default".into()),
+        // Its own, so it doesn't write over one open in a terminal here.
+        None if serve.is_some() => "remote".into(),
         None => "default".into(),
     };
     let session = Session::load_or_new(&name, &config.model, &config.system_prompt)?;
@@ -155,6 +174,15 @@ async fn main() -> Result<()> {
         }
     }
 
+    if let Some(port) = serve {
+        let result = serve::run(shell, events, port).await;
+        llamacpp::stop_all();
+        if let Err(e) = result {
+            eprintln!("Error: {e:?}");
+            std::process::exit(1);
+        }
+        std::process::exit(0);
+    }
     if cli.gui {
         #[cfg(feature = "gui")]
         return gui::run(shell, events);
@@ -221,6 +249,8 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
                 println!("{out}");
             }
         }
+        // main runs it, since it needs a session.
+        Cmd::Serve { .. } => unreachable!("handled in main"),
         Cmd::Pull { name } => {
             let client = backend::make(config)?;
             let (events, mut progress) = mpsc::unbounded_channel();

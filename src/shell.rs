@@ -63,7 +63,6 @@ fn say(tone: Tone, text: impl Into<String>) -> Lines {
 }
 
 /// One setting in effect, by dotted key, as a settings panel shows it.
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Setting {
     pub key: String,
@@ -185,7 +184,6 @@ impl Shell {
 
     /// Every setting in effect as dotted keys, except the model (which has
     /// /model) and the external tool list.
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn settings(&self) -> Vec<Setting> {
         let mut flat = vec![];
         if let Ok(tree) = serde_json::to_value(&self.agent.config) {
@@ -225,7 +223,7 @@ impl Shell {
     }
 
     /// Set (Some) or clear (None) one session setting and apply it now.
-    fn change_setting(&mut self, key: &str, value: Option<serde_json::Value>) -> Result<()> {
+    pub fn change_setting(&mut self, key: &str, value: Option<serde_json::Value>) -> Result<()> {
         if key == "model" {
             anyhow::bail!("use /model to switch models");
         }

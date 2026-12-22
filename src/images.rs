@@ -33,7 +33,6 @@ pub fn encode(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn decode(b64: &str) -> Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(b64).context("decoding an attached image")
 }
