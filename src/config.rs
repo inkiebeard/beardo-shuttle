@@ -41,6 +41,9 @@ pub struct Config {
     /// MCP servers to start; each one's tools are registered as
     /// `<server>__<tool>`.
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Local servers `/servers` can start on this machine, besides a ComfyUI
+    /// install, which is found without being listed.
+    pub servers: Vec<ServerConfig>,
     /// Limits on what `fetch_url` may reach and when it asks first.
     pub web: WebConfig,
     /// Reading replies aloud with Piper, in the window.
@@ -210,6 +213,25 @@ pub struct McpServerConfig {
     pub timeout_secs: u64,
 }
 
+/// A program that serves a page on this machine, such as ComfyUI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    /// What `/servers` calls it; letters, digits, `-` and `_`.
+    pub name: String,
+    /// Where it answers once it is up.
+    pub url: String,
+    /// A name on PATH or a full path.
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The folder to run it in; empty for shuttle's own.
+    #[serde(default)]
+    pub dir: String,
+    /// Extra environment variables, on top of shuttle's own.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
 fn yes() -> bool {
     true
 }
@@ -331,6 +353,7 @@ impl Default for Config {
             wrap_width: 100,
             tools: vec![],
             mcp_servers: vec![],
+            servers: vec![],
             web: WebConfig::default(),
             tts: TtsConfig::default(),
             idle_timeout_secs: 600,

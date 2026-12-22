@@ -30,6 +30,8 @@ pub const HELP: &str = "\
 /alias <name>      give the current model a short name to use in place of its
                    own (/alias <model> <name> for another; /alias lists them)
 /unalias <name>    drop an alias
+/servers           list this machine's local servers, such as ComfyUI
+/servers <do> <name>  start, stop or open one, or show its log
 /tools             list registered tools
 /config            show the settings in effect
 /set               list this session's settings
@@ -91,6 +93,8 @@ pub enum Outcome {
     Pull(String),
     /// The installed models changed: what to show, as for `Show`.
     ModelsChanged(Lines),
+    /// Local servers were looked at or changed: what to show.
+    ServersChanged(Lines),
     Quit,
 }
 
@@ -190,7 +194,7 @@ impl Shell {
             flatten("", &tree, &mut flat);
         }
         flat.into_iter()
-            .filter(|(key, _)| key != "model" && key != "tools" && key != "mcp_servers")
+            .filter(|(key, _)| key != "model" && key != "tools" && key != "mcp_servers" && key != "servers")
             .map(|(key, value)| Setting { overridden: self.session.settings.contains_key(&key), key, value })
             .collect()
     }
@@ -523,6 +527,9 @@ impl Shell {
                 // Taken literally, not read as TOML like /set values.
                 self.change_setting("system_prompt", Some(text.into()))?;
                 say(Tone::Normal, "system prompt set for this session")
+            }
+            ("servers", arg) => {
+                return Ok(Outcome::ServersChanged(crate::servers::command(&self.agent.config, arg.unwrap_or("")).await?));
             }
             ("tools", _) => say(Tone::Normal, self.agent.registry.names().join("\n")),
             ("thinking", _) => {

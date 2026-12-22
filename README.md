@@ -84,7 +84,7 @@ shuttle sessions | rename <old> <new> | forget <name> | models | pull <model> | 
 shuttle serve                                    # a web page for your other devices (see below)
 ```
 
-REPL commands: `/help /clear /compact /rewind /retry /branch /model /pull /remove /alias /unalias /image <path> /tools /config /set /unset /system /thinking /think on|off /sessions /session <name> /rename <new> /forget <name> /quit`.
+REPL commands: `/help /clear /compact /rewind /retry /branch /model /pull /remove /alias /unalias /image <path> /tools /servers /config /set /unset /system /thinking /think on|off /sessions /session <name> /rename <new> /forget <name> /quit`.
 
 `/model` with no argument prints the current model's card: family, parameter
 count, quantization, maximum context, capabilities, the model's own default
@@ -167,7 +167,7 @@ Every slash command
 works as in the terminal. The sidebar (☰) has drawers that open and close by
 their headers: **Sessions** to switch between, create, rename or delete, and
 **Models** to switch between or pull (right-click one to set its alias or remove
-it). The model name in the top bar is a picker too, and the settings
+it), and **Servers** if this machine has any [local servers](#local-servers). The model name in the top bar is a picker too, and the settings
 panel (⚙) edits this session's settings, including a multi-line editor for
 its system prompt. Right-click selected text in the transcript to reply
 quoting it, start a new session from it, or copy it. Builds without the
@@ -320,6 +320,49 @@ into something, so turn this on only for work you'd trust with `-y`.
 `shuttle serve --forget-passkeys` removes every passkey, say for a lost phone
 (sign the phone out of Tailscale too). `/quit` and `/set auto_approve` never
 work on the page.
+
+## Local servers
+
+shuttle can start, stop and open other local servers a machine has, such as
+[ComfyUI](https://github.com/Comfy-Org/ComfyUI) for making images and video.
+They are side-loaded: nothing is built in, there is nothing to switch on, and
+a machine without them just doesn't show them.
+
+```
+/servers                 list them and how they are doing
+/servers start comfyui   also: stop, open (in the browser), log
+```
+
+`shuttle servers ...` does the same from the command line. In the window they
+are the sidebar's **Servers** drawer, which is there only if this machine has
+one.
+
+ComfyUI needs no setup if Comfy Desktop installed it: shuttle reads where it
+is, its Python and its launch options from Comfy Desktop's own records. A copy
+in `~/ComfyUI` with its own `.venv` or `venv` is found too. List anything else
+in that machine's config; an entry named `comfyui` replaces the one found:
+
+```toml
+[[servers]]
+name = "clips"
+url = "http://127.0.0.1:8765"      # where it answers once it is up
+command = "python3"                # on PATH, or a full path
+args = ["web.py"]
+dir = "~/clips"                    # optional, as are args and env
+env = { SOME_SETTING = "1" }
+```
+
+An entry whose program or folder isn't there is left out of the window, and
+`/servers` says what is missing, so one config can be shared between machines.
+
+A server keeps running when shuttle closes, so a long render isn't lost, and a
+later shuttle can stop it. shuttle only stops servers it started: one opened
+some other way shows as running and can be opened, not stopped. Output goes to
+`servers/<name>.log` in shuttle's data directory.
+
+On macOS, a server kept in Documents, Desktop or Downloads makes the system ask
+once whether Shuttle may use that folder. Until that is answered the server
+stays at `starting`.
 
 ## Running models with llama.cpp
 

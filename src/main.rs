@@ -13,6 +13,7 @@ mod markdown;
 mod ollama;
 mod repeat;
 mod serve;
+mod servers;
 mod session;
 mod shell;
 mod store;
@@ -80,6 +81,9 @@ enum Cmd {
     Forget { name: String },
     /// List models available on the Ollama host
     Models,
+    /// List local servers such as ComfyUI, or start, stop or open one:
+    /// `servers start comfyui`
+    Servers { args: Vec<String> },
     /// Write a default config file
     Init,
     /// Invoke one tool directly with JSON arguments, for testing
@@ -263,6 +267,7 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
                 None => eprintln!("{}", ui::dim("pull stopped; run it again to resume")),
             }
         }
+        Cmd::Servers { args } => print_lines(&servers::command(config, &args.join(" ")).await?),
         Cmd::Init => {
             let path = Config::write_default()?;
             println!("wrote {}", path.display());
@@ -501,7 +506,7 @@ impl Repl {
         let Some(outcome) = cancellable(self.shell.command(cmd)).await else { return Ok(Flow::Continue) };
         match outcome {
             Outcome::Quit => return Ok(Flow::Quit),
-            Outcome::Show(lines) | Outcome::ModelsChanged(lines) => print_lines(&lines),
+            Outcome::Show(lines) | Outcome::ModelsChanged(lines) | Outcome::ServersChanged(lines) => print_lines(&lines),
             Outcome::Cleared => println!("cleared"),
             Outcome::Opened(notes) => {
                 print_lines(&notes);

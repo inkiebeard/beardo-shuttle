@@ -597,7 +597,7 @@ impl Worker {
             run.hub.output(lines);
         };
         match outcome {
-            Outcome::Show(lines) => show(shell, run, lines),
+            Outcome::Show(lines) | Outcome::ServersChanged(lines) => show(shell, run, lines),
             Outcome::ModelsChanged(lines) => {
                 show(shell, run, lines);
                 self.list_models().await;

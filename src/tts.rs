@@ -33,7 +33,8 @@ fn sideload_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn expand(p: &str) -> PathBuf {
+/// `~/` at the start of a path stands for the home directory.
+pub fn expand(p: &str) -> PathBuf {
     match p.strip_prefix("~/").zip(dirs::home_dir()) {
         Some((rest, home)) => home.join(rest),
         None => PathBuf::from(p),

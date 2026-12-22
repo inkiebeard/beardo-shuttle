@@ -67,6 +67,7 @@ pub fn run(shell: Shell, events: mpsc::UnboundedReceiver<Event>) -> Result<()> {
                 cc.egui_ctx.add_plugin(grab.clone());
                 runtime.spawn(worker(shell, request_rx, cancel_rx, updates_tx, cc.egui_ctx.clone()));
                 let _ = requests.send(Request::ListModels);
+                let _ = requests.send(Request::ListServers);
                 let speaker = crate::tts::Speaker::new();
                 Ok(Box::new(App { state: app_state, events, updates, requests, cancel, grab, speaker, sidebar: sidebar::drawers() }))
             }),
@@ -86,6 +87,8 @@ enum Request {
     Command { cmd: String, quiet: bool },
     /// Refresh the installed-model list for the picker.
     ListModels,
+    /// See how the local servers are doing.
+    ListServers,
     /// Act on prompt `n` of the session, which should still read `expect`.
     Rewind { n: usize, expect: String, how: How },
 }
@@ -110,6 +113,7 @@ enum Update {
     /// the other updates.
     Snapshot(Box<Snapshot>),
     Models(Result<Vec<ModelRow>, String>),
+    Servers(Vec<crate::servers::Row>),
     /// Images a command attached (/image): add them to the input's.
     Attach(Vec<String>),
 }
@@ -195,6 +199,11 @@ async fn worker(
                 ctx.request_repaint();
                 continue;
             }
+            Request::ListServers => {
+                let _ = updates.send(Update::Servers(crate::servers::rows(&shell.agent.config).await));
+                ctx.request_repaint();
+                continue;
+            }
             Request::Prompt { text, mut images } => {
                 // Anything /image attached that the window hasn't taken yet.
                 images.splice(0..0, std::mem::take(&mut shell.attachments));
@@ -208,6 +217,10 @@ async fn worker(
                 Outcome::Show(lines) => Done::Output { lines, quiet },
                 Outcome::ModelsChanged(lines) => {
                     let _ = updates.send(Update::Models(model_rows(&shell).await));
+                    Done::Output { lines, quiet }
+                }
+                Outcome::ServersChanged(lines) => {
+                    let _ = updates.send(Update::Servers(crate::servers::rows(&shell.agent.config).await));
                     Done::Output { lines, quiet }
                 }
                 Outcome::Cleared => Done::Cleared,
@@ -502,6 +515,8 @@ struct State {
     show_thinking: bool,
     snapshot: Snapshot,
     models: Option<Result<Vec<ModelRow>, String>>,
+    /// Local servers, those this machine can't run included.
+    servers: Vec<crate::servers::Row>,
     focus_input: bool,
     /// /quit was run; close the window.
     quit: bool,
@@ -659,6 +674,7 @@ impl App {
                     self.state.snapshot = *snapshot;
                 }
                 Update::Models(models) => self.state.models = Some(models),
+                Update::Servers(servers) => self.state.servers = servers,
                 Update::Attach(images) => self.state.incoming.push((images, false)),
             }
         }
@@ -988,7 +1004,7 @@ impl App {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.toggle_value(&mut self.state.show_sidebar, "☰").on_hover_text("Sidebar: sessions, models");
+            ui.toggle_value(&mut self.state.show_sidebar, "☰").on_hover_text("Sidebar: sessions, models, local servers");
             ui.label(RichText::new("shuttle").strong());
             ui.label(RichText::new(format!("· {} ·", self.state.snapshot.session)).weak());
             self.model_picker(ui);
@@ -1080,6 +1096,10 @@ impl App {
         input.push_str(&format!("\"{}\"\n", text.trim()));
         self.state.caret_to_end = true;
         self.state.focus_input = true;
+    }
+
+    fn refresh_servers(&mut self) {
+        let _ = self.requests.send(Request::ListServers);
     }
 
     fn refresh_models(&mut self) {

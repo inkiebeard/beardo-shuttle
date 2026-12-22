@@ -6,6 +6,7 @@
 //! things with slash commands (`app.quiet`, `app.send_text`).
 
 mod models;
+mod servers;
 mod sessions;
 
 use super::App;
@@ -13,11 +14,20 @@ use eframe::egui::{self, Align2, CornerRadius, Frame, Rect, RichText, ScrollArea
 
 /// Every drawer, top to bottom, and whether it starts open.
 pub(super) fn drawers() -> Vec<Slot> {
-    vec![Slot::new(sessions::Sessions::default(), true), Slot::new(models::Models::default(), true)]
+    vec![
+        Slot::new(sessions::Sessions::default(), true),
+        Slot::new(models::Models::default(), true),
+        Slot::new(servers::Servers::default(), true),
+    ]
 }
 
 pub(super) trait Drawer {
     fn title(&self) -> &'static str;
+
+    /// Whether it has a place in the sidebar at all just now.
+    fn shown(&self, _app: &App) -> bool {
+        true
+    }
 
     /// What stays put above the list: a text field, a question to answer.
     fn controls(&mut self, _app: &mut App, _ui: &mut egui::Ui) {}
@@ -50,13 +60,15 @@ impl App {
         // Out of `self` while they draw, so each can be handed the app.
         let mut slots = std::mem::take(&mut self.sidebar);
         let gap = ui.spacing().item_spacing.y;
-        let open = slots.iter().filter(|s| s.open).count();
+        let shown: Vec<bool> = slots.iter().map(|s| s.drawer.shown(self)).collect();
+        let visible = || slots.iter().zip(&shown).filter(|(_, shown)| **shown).map(|(s, _)| s);
+        let open = visible().filter(|s| s.open).count();
         // A gap follows every header and every open body.
-        let chrome = slots.len() as f32 * (HEADER + gap) + open as f32 * gap;
-        let wants: Vec<f32> = slots.iter().filter(|s| s.open).map(|s| s.wants).collect();
+        let chrome = visible().count() as f32 * (HEADER + gap) + open as f32 * gap;
+        let wants: Vec<f32> = visible().filter(|s| s.open).map(|s| s.wants).collect();
         let mut heights = share(ui.available_height() - chrome, &wants).into_iter();
         ScrollArea::vertical().id_salt("sidebar").auto_shrink(false).show(ui, |ui| {
-            for slot in &mut slots {
+            for (slot, _) in slots.iter_mut().zip(&shown).filter(|(_, shown)| **shown) {
                 let title = slot.drawer.title();
                 // Settled before the header's click, which takes effect next
                 // frame, when the heights are shared out afresh.
@@ -286,6 +298,24 @@ mod tests {
         assert_eq!(ui.asked(), None);
         ui.click("Remove", egui::PointerButton::Primary);
         assert_eq!(ui.asked().as_deref(), Some("remove hf.co/u/L:Q4"));
+    }
+
+    #[test]
+    fn servers_show_only_where_there_are_some() {
+        use crate::servers::{Row, Status};
+        let mut ui = Headless::new(&["phi3:mini"]);
+        let shown = |ui: &mut Headless, text: &str| ui.frame(vec![]).iter().any(|(t, _)| t == text);
+        let row = |status| Row { name: "comfyui".into(), url: "http://127.0.0.1:8188".into(), status };
+        assert!(!shown(&mut ui, "Servers"));
+        ui.app.state.servers = vec![row(Status::Missing("no folder".into()))];
+        assert!(!shown(&mut ui, "Servers"));
+        ui.app.state.servers = vec![row(Status::Stopped)];
+        ui.frame(vec![]);
+        ui.click("Start", egui::PointerButton::Primary);
+        assert_eq!(ui.asked().as_deref(), Some("servers start comfyui"));
+        // Someone else's can be opened but not stopped.
+        ui.app.state.servers = vec![row(Status::Running { ours: false })];
+        assert!(shown(&mut ui, "Open") && !shown(&mut ui, "Stop"));
     }
 
     #[test]
