@@ -441,6 +441,9 @@ async fn set(State(app): State<App>, headers: HeaderMap, Json(body): Json<Change
 fn holds_key(text: &str) -> bool {
     let text = text.to_ascii_lowercase().replace('-', "_");
     ["api_key", "password", "secret"].iter().any(|word| text.contains(word))
+        // Whole words, since `context_tokens` is no secret. `-hft` is
+        // llama-server's short form of `--hf-token`.
+        || text.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word, "token" | "hft"))
 }
 
 /// Every key and password in a config, to keep off the page.

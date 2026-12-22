@@ -89,6 +89,7 @@ impl Page {
         let (tx, events) = mpsc::unbounded_channel();
         let mut config = Config { model: "m".into(), auto_approve: true, ..Config::default() };
         config.search.brave_api_key = Some("hunter22".into());
+        config.llama_args = vec!["--hf-token".into(), "hunter44".into()];
         let registry = Registry { tools: vec![Box::new(Danger(runs.clone()))] };
         let agent = Agent::new(Box::new(Scripted), registry, config.clone(), tx);
         let shell = Shell::new(agent, Session::new(session, "m", "sys"), config, Default::default(), true);

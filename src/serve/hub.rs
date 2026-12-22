@@ -494,6 +494,8 @@ mod tests {
     fn a_key_being_set_is_not_shown() {
         assert_eq!(echo("/set search.brave_api_key abc"), "/set search.brave_api_key •••");
         assert_eq!(echo(r#"/set llama_args ["--api-key", "abc"]"#), "/set llama_args •••");
+        assert_eq!(echo(r#"/set llama_args ["--hf-token", "abc"]"#), "/set llama_args •••");
+        assert_eq!(echo(r#"/set llama_args ["-hft", "abc"]"#), "/set llama_args •••");
         assert_eq!(echo("/set context_tokens 8000"), "/set context_tokens 8000");
         assert_eq!(echo("what is an api_key?"), "what is an api_key?");
     }
