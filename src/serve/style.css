@@ -99,6 +99,7 @@ h2 { font-size: 18px; margin: 8px 0; }
 .item { display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--line); }
 .item .pick { flex: 1; min-width: 0; background: none; border: none; text-align: left; padding: 8px 0; overflow-wrap: anywhere; }
 .item .pick div { color: var(--dim); font-size: 13px; }
+.item a.small { padding: 6px 8px; font-size: 13px; color: var(--accent); }
 .item.on .pick { color: var(--accent); font-weight: 600; }
 .setting { padding: 8px 0; border-bottom: 1px solid var(--line); }
 .setting .label { display: flex; justify-content: space-between; align-items: center; min-height: 32px; font-size: 14px; overflow-wrap: anywhere; }

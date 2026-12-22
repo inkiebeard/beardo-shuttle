@@ -152,7 +152,7 @@ async fn status(server: &ServerConfig) -> Status {
 }
 
 /// Whether anything speaks HTTP there; which page it serves doesn't matter.
-async fn answers(url: &str) -> bool {
+pub async fn answers(url: &str) -> bool {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

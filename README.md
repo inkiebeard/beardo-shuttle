@@ -267,6 +267,24 @@ changing from `--http` to `--https` on the same port. `--port` picks another
 port (change it in both). The page works only while `shuttle serve` runs and
 the machine is awake.
 
+On a Mac, shuttle can see to both:
+
+```bash
+cd ~/notes && shuttle serve --at-login --stay-awake   # now, and at every login
+shuttle serve --not-at-login                          # undo it, and stop it
+```
+
+`--at-login` keeps the folder and options it was given (run it again to change
+them), and starts shuttle again if it fails. It starts once you have logged in,
+not when the machine turns on. There is no terminal, so the addresses and
+passkey codes go to `serve.log` in shuttle's data directory, which only you can
+read. macOS may ask before it can use a folder in Documents, Desktop or
+Downloads.
+
+`--stay-awake` works without `--at-login` too. It stops the Mac sleeping while
+it is plugged in, though the screen still turns off. On battery, or with the lid
+shut, it sleeps as usual.
+
 The page does most of what the window does: formatted replies, sessions (☰),
 models (tap the name at the top), photos (📎), queued messages, and Copy, Edit,
 Retry and Branch on each prompt. Replies can be read aloud with the device's own
@@ -297,8 +315,9 @@ Anyone who can use the page can run commands on the machine, so:
 
 ### Unlocking
 
-Settings, the system prompt, pulling and removing models, deleting sessions and
-the commands that go with them need the page unlocked (🔒) with a passkey: your
+Settings, the system prompt, pulling and removing models, deleting sessions,
+starting and stopping [local servers](#local-servers), and the commands that go
+with them need the page unlocked (🔒) with a passkey: your
 phone's fingerprint, face or PIN check. The first time on each device, the page
 asks for a code that shuttle shows in the terminal it runs in, so holding your
 unlocked phone isn't enough to add one. Phones and Macs work; a Windows PC may
@@ -334,8 +353,14 @@ a machine without them just doesn't show them.
 ```
 
 `shuttle servers ...` does the same from the command line. In the window they
-are the sidebar's **Servers** drawer, which is there only if this machine has
-one.
+are the sidebar's **Servers** drawer, and on the
+[web page](#from-your-other-devices) they are under 🖥; both are there only if
+this machine has one.
+
+The web page needs unlocking to start, stop or read the log of a server. On
+another device it links to one only if that answers at this machine's Tailscale
+name, on the same port: a server that listens on the tailnet itself, or one you
+pass on, as with `tailscale serve --bg --http=8188 http://127.0.0.1:8188`.
 
 ComfyUI needs no setup if Comfy Desktop installed it: shuttle reads where it
 is, its Python and its launch options from Comfy Desktop's own records. A copy

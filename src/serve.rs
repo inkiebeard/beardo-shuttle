@@ -12,12 +12,13 @@
 
 mod access;
 mod hub;
+mod login;
 mod passkey;
 
 use crate::config::Config;
 use crate::events::Event;
 use crate::shell::{Lines, Outcome, Shell, Tone};
-use access::{Access, Verdict};
+use access::{Access, Tailnet, Verdict};
 use anyhow::{Context, Result};
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -27,17 +28,20 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
+pub use login::{at_login, not_at_login};
 use hub::{How, Hub, Job, What};
 use passkey::Passkeys;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::time::Duration;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// Commands any page may run. The rest need it unlocked: /set and /config
 /// among them, since settings can name programs for shuttle to start.
 const COMMANDS: &[&str] = &[
+    // /servers alone, which lists them, is allowed too: see `permit`.
     "branch", "clear", "compact", "help", "model", "rename", "retry", "rewind", "session", "sessions", "think", "tools",
 ];
 
@@ -53,12 +57,14 @@ const HELP: &str = "\
 /model <name>      switch model
 /think on|off      enable/disable the model's thinking phase
 /tools             list registered tools
+/servers           list this machine's local servers, such as ComfyUI
 /sessions          list saved sessions
 /session <name>    switch to a session, creating it if new
 /rename <new>      rename this session
 With the page unlocked (the padlock):
 /set, /unset, /config, /system, /thinking, /image <path>,
-/pull, /remove, /alias, /unalias, /forget";
+/pull, /remove, /alias, /unalias, /forget,
+/servers start|stop|log <name>";
 
 /// 20 MB: a few photos, which the page shrinks before sending.
 const BODY: usize = 20 << 20;
@@ -77,46 +83,86 @@ pub fn forget_passkeys() -> Result<()> {
     Ok(())
 }
 
-/// Serve until Ctrl-C.
-pub async fn run(shell: Shell, events: mpsc::UnboundedReceiver<Event>, port: u16) -> Result<()> {
+/// Serve until Ctrl-C, or until told to end.
+pub async fn run(shell: Shell, events: mpsc::UnboundedReceiver<Event>, port: u16, stay_awake: bool) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .with_context(|| format!("listening on 127.0.0.1:{port}; --port picks another"))?;
     let port = listener.local_addr()?.port();
-    let tailnet = access::tailnet().await;
+    if stay_awake {
+        login::stay_awake()?;
+    }
+    let found = access::tailnet().await;
     let key = crate::llamacpp::random_key();
 
     eprintln!("shuttle · session `{}` · tools work in {}", shell.session.name, std::env::current_dir()?.display());
     // By name, since a passkey can't belong to a bare address.
     eprintln!("on this machine:  http://localhost:{port}/?key={key}");
-    match &tailnet {
+    let tailnet = Arc::new(OnceLock::new());
+    match found {
         Ok(t) => {
-            let scheme = if t.https { "https" } else { "http" };
-            eprintln!("on your tailnet:  {scheme}://{}:{port}/  (as {})", t.dns_name, t.login);
-            eprintln!("  needs, once:    tailscale serve --bg --{scheme}={port} http://127.0.0.1:{port}");
-            if !t.https {
-                eprintln!("  unlocking it with a passkey needs HTTPS certificates turned on for your tailnet");
-            }
+            announce(&t, port);
+            let _ = tailnet.set(t);
         }
-        Err(e) => eprintln!("only this machine can connect: {e:#}"),
+        Err(e) => {
+            eprintln!("only this machine can connect until Tailscale does: {e:#}");
+            // At login shuttle can well be up before it.
+            let tailnet = tailnet.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    if let Ok(t) = access::tailnet().await {
+                        announce(&t, port);
+                        let _ = tailnet.set(t);
+                        return;
+                    }
+                }
+            });
+        }
+    }
+    if stay_awake {
+        eprintln!("keeping this machine awake while it is plugged in");
     }
     eprintln!("Ctrl-C stops it.");
 
-    let access = Access::new(key, tailnet.ok());
+    let access = Access::new(key, tailnet.clone());
     tokio::select! {
-        res = async { axum::serve(listener, start(shell, events, access, Passkeys::new())).await } => res.context("serving"),
+        res = async { axum::serve(listener, start(shell, events, access, Passkeys::new(), tailnet)).await } => res.context("serving"),
         // Open pages hold their connections, so don't wait for them.
         _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = ended() => Ok(()),
     }
 }
 
-/// Start the worker and make the routes that talk to it.
-fn start(shell: Shell, events: mpsc::UnboundedReceiver<Event>, access: Access, keys: Passkeys) -> Router {
+/// Say where other devices can open the page.
+fn announce(t: &Tailnet, port: u16) {
+    let scheme = if t.https { "https" } else { "http" };
+    eprintln!("on your tailnet:  {scheme}://{}:{port}/  (as {})", t.dns_name, t.login);
+    eprintln!("  needs, once:    tailscale serve --bg --{scheme}={port} http://127.0.0.1:{port}");
+    if !t.https {
+        eprintln!("  unlocking it with a passkey needs HTTPS certificates turned on for your tailnet");
+    }
+}
+
+/// Told to end by the system, as at logout. Ending properly stops any model
+/// server shuttle started.
+async fn ended() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        term.recv().await;
+        return;
+    }
+    std::future::pending().await
+}
+
+/// Start the worker and make the routes that talk to it. `tailnet` is set
+/// once this machine is on one.
+fn start(shell: Shell, events: mpsc::UnboundedReceiver<Event>, access: Access, keys: Passkeys, tailnet: Arc<OnceLock<Tailnet>>) -> Router {
     let keys = Arc::new(keys);
     let hub = Arc::new(Hub::new(&shell, keys.clone()));
     let (cancel, cancel_rx) = mpsc::unbounded_channel();
     let run = Run { events, cancel: cancel_rx, hub: hub.clone() };
-    tokio::spawn(Worker { shell, run, keys: keys.clone() }.work());
+    tokio::spawn(Worker { shell, run, keys: keys.clone(), tailnet }.work());
     let app = App { hub, access: Arc::new(access), keys, cancel };
     Router::new()
         .route("/", get(|| async { asset("text/html; charset=utf-8", include_str!("serve/page.html")) }))
@@ -130,6 +176,7 @@ fn start(shell: Shell, events: mpsc::UnboundedReceiver<Event>, access: Access, k
         .route("/unqueue", post(unqueue))
         .route("/rewind", post(rewind))
         .route("/models", post(models))
+        .route("/servers", post(servers))
         .route("/approve", post(approve))
         .route("/stop", post(stop))
         .route("/passkey/begin", post(passkey_begin))
@@ -270,6 +317,9 @@ fn permit(cmd: &str, unlocked: bool) -> Result<(), String> {
     match words.next().unwrap_or("") {
         "quit" | "exit" | "q" => Err("stop shuttle serve where it was started".into()),
         "set" if words.next() == Some("auto_approve") => Err(NO_AUTO.into()),
+        // It would open on the machine's own screen.
+        "servers" if words.clone().next() == Some("open") => Err("use the link under Servers to open one here".into()),
+        "servers" if words.next().is_none() => Ok(()),
         name if unlocked || COMMANDS.contains(&name) => Ok(()),
         name => Err(format!("/{name} needs the page unlocked (the padlock)")),
     }
@@ -302,6 +352,11 @@ async fn rewind(State(app): State<App>, headers: HeaderMap, Json(body): Json<Rew
 
 async fn models(State(app): State<App>, headers: HeaderMap) -> Answer {
     app.hub.add_if_idle(app.job(&headers, What::Models)).map_err(busy)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn servers(State(app): State<App>, headers: HeaderMap) -> Answer {
+    app.hub.add_if_idle(app.job(&headers, What::Servers)).map_err(busy)?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -452,7 +507,11 @@ fn secrets(config: &Config) -> Vec<String> {
     for server in &config.mcp_servers {
         found.extend(server.env.values().cloned());
     }
+    for server in &config.servers {
+        found.extend(server.env.iter().filter(|(k, _)| holds_key(k)).map(|(_, v)| v.clone()));
+    }
     let commands = config.mcp_servers.iter().map(|s| &s.args).chain(config.tools.iter().map(|t| &t.args));
+    let commands = commands.chain(config.servers.iter().map(|s| &s.args));
     for args in commands.chain([&config.llama_args]) {
         for (i, arg) in args.iter().enumerate().filter(|(_, arg)| holds_key(arg)) {
             // `--api-key=abc` or `--api-key abc`.
@@ -487,6 +546,7 @@ struct Worker {
     shell: Shell,
     run: Run,
     keys: Arc<Passkeys>,
+    tailnet: Arc<OnceLock<Tailnet>>,
 }
 
 /// What running something needs besides the shell, which it borrows.
@@ -531,6 +591,7 @@ impl Worker {
     async fn work(mut self) {
         let hub = self.run.hub.clone();
         self.list_models().await;
+        self.list_servers().await;
         hub.finish(&self.shell);
         loop {
             let job = hub.next().await;
@@ -549,6 +610,7 @@ impl Worker {
                 What::Quiet(cmd) => self.command(&cmd, unlocked, true, &job.page).await,
                 What::Rewind { n, expect, how } => self.rewind(n, &expect, how, &job.page).await,
                 What::Models => self.list_models().await,
+                What::Servers => self.list_servers().await,
                 // Dropping `reply` says the page is locked.
                 What::Settings(reply) if unlocked => drop(reply.send(settings_of(&self.shell))),
                 What::Set { key, value, reply } if unlocked => {
@@ -597,7 +659,11 @@ impl Worker {
             run.hub.output(lines);
         };
         match outcome {
-            Outcome::Show(lines) | Outcome::ServersChanged(lines) => show(shell, run, lines),
+            Outcome::Show(lines) => show(shell, run, lines),
+            Outcome::ServersChanged(lines) => {
+                show(shell, run, lines);
+                self.list_servers().await;
+            }
             Outcome::ModelsChanged(lines) => {
                 show(shell, run, lines);
                 self.list_models().await;
@@ -654,6 +720,52 @@ impl Worker {
             self.run.hub.models(cards.iter().map(row).collect());
         }
     }
+
+    async fn list_servers(&mut self) {
+        let rows = crate::servers::rows(&self.shell.agent.config).await;
+        let name = self.tailnet.get().map(|t| t.dns_name.as_str());
+        let rows = rows.into_iter().map(|row| server_row(row, name));
+        let rows = futures_util::future::join_all(rows).await;
+        self.run.hub.servers(rows.into_iter().flatten().collect());
+    }
+}
+
+/// A local server as the page lists it.
+async fn server_row(row: crate::servers::Row, name: Option<&str>) -> Option<Value> {
+    use crate::servers::Status;
+    let (status, ours) = match row.status {
+        Status::Missing(_) => return None,
+        Status::Running { ours } => ("running", ours),
+        Status::Starting => ("starting", true),
+        Status::Exited => ("exited", false),
+        Status::Stopped => ("stopped", false),
+    };
+    let running = status == "running";
+    // An address of this machine's own is no use to another device, so see
+    // whether the server is there under the tailnet name as well.
+    let away = match name {
+        Some(name) if running => tailnet_link(&row.url, name).await,
+        _ => None,
+    };
+    let here = Some(row.url).filter(|u| running && (u.starts_with("http://") || u.starts_with("https://")));
+    Some(json!({ "name": row.name, "status": status, "ours": ours, "here": here, "away": away }))
+}
+
+/// Where other devices on the tailnet can open the server at `url`: one that
+/// listens on the tailnet itself, or that `tailscale serve` passes on.
+async fn tailnet_link(url: &str, name: &str) -> Option<String> {
+    let mut link = reqwest::Url::parse(url).ok()?;
+    let port = link.port_or_known_default()?;
+    link.set_host(Some(name)).ok()?;
+    // HTTPS first, since an HTTPS port answers plain HTTP with an error page.
+    for scheme in ["https", "http"] {
+        link.set_scheme(scheme).ok()?;
+        link.set_port(Some(port)).ok()?;
+        if crate::servers::answers(link.as_str()).await {
+            return Some(link.to_string());
+        }
+    }
+    None
 }
 
 #[cfg(test)]

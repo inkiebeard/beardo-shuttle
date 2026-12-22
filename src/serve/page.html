@@ -17,6 +17,7 @@
   <button id="open-models" type="button" class="bare titles" aria-label="Session and model">
     <span id="session"></span><span id="model"></span>
   </button>
+  <button id="open-servers" type="button" class="bare" aria-label="Servers" hidden>🖥</button>
   <button id="open-settings" type="button" class="bare" aria-label="Settings">⚙</button>
   <button id="padlock" type="button" class="bare" aria-label="Unlock">🔒</button>
 </header>
@@ -48,6 +49,13 @@
   <div class="top"><h2 id="models-title">Models</h2><button type="button" class="bare close" aria-label="Close">✕</button></div>
   <div id="model-list" class="list"></div>
   <form id="pull" class="row"><input id="pull-name" placeholder="qwen3:4b" aria-label="Model to download" autocapitalize="off" autocomplete="off"><button>Download</button></form>
+</dialog>
+
+<dialog id="servers" aria-labelledby="servers-title">
+  <div class="top"><h2 id="servers-title">Servers</h2><button type="button" class="bare close" aria-label="Close">✕</button></div>
+  <p class="dim">Programs on the computer. They keep running when shuttle stops.</p>
+  <p id="servers-problem" class="error" role="alert"></p>
+  <div id="server-list" class="list"></div>
 </dialog>
 
 <dialog id="unlock" aria-labelledby="unlock-title">

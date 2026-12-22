@@ -10,7 +10,7 @@ const keep = (key, value) => { try { localStorage.setItem(key, value); } catch {
 const kept = (key) => { try { return localStorage.getItem(key); } catch { return null; } };
 
 let entries = [], nodes = [], connected = false;
-let meta = { busy: false, status: "", model: "", session: "", sessions: [], models: [], aliases: {}, queue: [] };
+let meta = { busy: false, status: "", model: "", session: "", sessions: [], models: [], servers: [], aliases: {}, queue: [] };
 let photos = [];
 // While unlocked: the token, when it runs out, and the timer.
 let unlocked = null;
@@ -217,6 +217,8 @@ function showMeta(next) {
   }));
   if ($("sessions").open) listSessions();
   if ($("models").open) listModels();
+  $("open-servers").hidden = !meta.servers.length;
+  if ($("servers").open) listServers();
   showStatus();
 }
 
@@ -489,6 +491,51 @@ $("pull").onsubmit = (e) => {
     }
   });
 };
+
+// Local servers, such as ComfyUI.
+const local = ["localhost", "127.0.0.1"].includes(location.hostname);
+const serversProblem = (why) => { $("servers-problem").textContent = why; };
+
+function listServers() {
+  $("server-list").replaceChildren(...meta.servers.map((s) => {
+    const row = el("div", "item"), about = el("div", "pick", s.name);
+    const link = local ? s.here : s.away;
+    const only = s.status === "running" && !link ? " · opens only on the computer" : "";
+    about.append(el("div", s.status === "exited" ? "error" : "", s.status + only));
+    row.append(about);
+    if (link) {
+      const open = el("a", "small", "Open");
+      open.href = link;
+      open.target = "_blank";
+      open.rel = "noopener noreferrer";
+      row.append(open);
+    }
+    const act = (text, action, sure) => row.append(button(text, "small", () => needing(async () => {
+      if (sure && !confirm(sure)) return;
+      serversProblem("");
+      // A log goes in the transcript; the rest show here.
+      const reading = action === "log";
+      const sent = await post("/send", { text: `/servers ${action} ${s.name}`, quiet: !reading }, serversProblem);
+      if (sent && reading) $("servers").close();
+    })));
+    if (s.ours) act("Stop", "stop", `Stop ${s.name}? Anything it is working on is lost.`);
+    if (s.status === "stopped" || s.status === "exited") act("Start", "start");
+    if (s.ours || s.status === "exited") act("Log", "log");
+    return row;
+  }));
+}
+
+const askServers = () => { if (!meta.busy) post("/servers", {}, () => {}); };
+$("open-servers").onclick = () => {
+  serversProblem("");
+  listServers();
+  $("servers").showModal();
+  askServers();
+};
+// Notice when one that is starting is ready.
+setInterval(() => {
+  if ($("servers").open && !document.hidden && meta.servers.some((s) => s.status === "starting")) askServers();
+}, 2000);
 
 // ---- Unlocking
 

@@ -10,7 +10,6 @@ use crate::session::Session;
 use crate::tools::{Registry, Tool};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 /// Calls `danger` once for each prompt, then replies "done".
 struct Scripted;
@@ -89,6 +88,24 @@ impl Page {
         let (tx, events) = mpsc::unbounded_channel();
         let mut config = Config { model: "m".into(), auto_approve: true, ..Config::default() };
         config.search.brave_api_key = Some("hunter22".into());
+        config.servers = vec![
+            crate::config::ServerConfig {
+                name: "websleeper".into(),
+                url: "http://127.0.0.1:9".into(),
+                command: "sh".into(),
+                args: vec!["-c".into(), "echo up $API_KEY; sleep 60".into()],
+                dir: String::new(),
+                env: [("API_KEY".to_string(), "hunter55".to_string())].into(),
+            },
+            crate::config::ServerConfig {
+                name: "elsewhere".into(),
+                url: "http://127.0.0.1:9".into(),
+                command: "not-on-this-machine".into(),
+                args: vec![],
+                dir: String::new(),
+                env: Default::default(),
+            },
+        ];
         config.llama_args = vec!["--hf-token".into(), "hunter44".into()];
         let registry = Registry { tools: vec![Box::new(Danger(runs.clone()))] };
         let agent = Agent::new(Box::new(Scripted), registry, config.clone(), tx);
@@ -96,7 +113,7 @@ impl Page {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let keys = crate::config::data_dir().join(format!("{session}-passkeys.json"));
-        let router = start(shell, events, Access::new("secret".into(), None), Passkeys::at(keys.clone()));
+        let router = start(shell, events, Access::new("secret".into(), Default::default()), Passkeys::at(keys.clone()), Default::default());
         tokio::spawn(async move { axum::serve(listener, router).await });
         let http = reqwest::Client::builder().resolve("localhost", addr).build().unwrap();
         Self { base: format!("http://localhost:{}", addr.port()), http, runs, keys }
@@ -241,6 +258,34 @@ async fn settings_need_the_page_unlocked() {
     page.ask("/lock", json!({}), &token).await;
     assert_eq!(page.ask("/settings", json!({}), &token).await.0, 423);
     assert_eq!(page.ask("/send", json!({ "text": "/config" }), &token).await.0, 423);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_servers_show_to_any_page_but_only_an_unlocked_one_runs_them() {
+    let page = Page::open("serve-servers").await;
+    let row = |s: &Value| s["meta"]["servers"].as_array().unwrap().iter().find(|r| r["name"] == "websleeper").cloned();
+    let state = page.until(|s| s["meta"]["busy"] == false && row(s).is_some()).await;
+    assert_eq!(row(&state).unwrap()["status"], "stopped");
+    assert!(!state["meta"]["servers"].to_string().contains("elsewhere"), "this machine doesn't have it");
+    assert_eq!(page.post("/send", json!({ "text": "/servers" })).await, 202);
+    page.idle().await;
+    for cmd in ["start", "stop", "log", "open"] {
+        assert_eq!(page.post("/send", json!({ "text": format!("/servers {cmd} websleeper") })).await, 423, "{cmd}");
+    }
+
+    let token = page.unlock().await;
+    let run = async |cmd: &str| page.ask("/send", json!({ "text": format!("/servers {cmd} websleeper"), "quiet": cmd != "log" }), &token).await.0;
+    assert_eq!(run("open").await, 423, "it would open on the computer");
+    assert_eq!(run("start").await, 202);
+    let state = page.until(|s| s["meta"]["busy"] == false && row(s).unwrap()["status"] == "starting").await;
+    assert_eq!(row(&state).unwrap()["ours"], true);
+    assert_eq!(run("log").await, 202);
+    let state = page.until(|s| s.to_string().contains("up •••")).await;
+    assert!(!state.to_string().contains("hunter55"));
+    page.idle().await;
+    assert_eq!(run("stop").await, 202);
+    page.until(|s| s["meta"]["busy"] == false && row(s).unwrap()["status"] == "stopped").await;
 }
 
 #[tokio::test]

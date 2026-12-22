@@ -96,6 +96,16 @@ enum Cmd {
         /// Remove every passkey that can unlock the page, then exit
         #[arg(long)]
         forget_passkeys: bool,
+        /// Start it now and whenever you log in, in this folder and with
+        /// these options (macOS)
+        #[arg(long)]
+        at_login: bool,
+        /// Stop starting it when you log in, and stop the one running
+        #[arg(long, conflicts_with = "at_login")]
+        not_at_login: bool,
+        /// Keep the computer awake while it runs and is plugged in (macOS)
+        #[arg(long)]
+        stay_awake: bool,
     },
     /// Download a model, e.g. `qwen3:4b` or `hf.co/<user>/<repo>:<quant>`
     Pull { name: String },
@@ -125,13 +135,17 @@ async fn main() -> Result<()> {
 
     let serve = match cli.cmd {
         Some(Cmd::Serve { forget_passkeys: true, .. }) => return serve::forget_passkeys(),
-        Some(Cmd::Serve { port, .. }) => Some(port),
+        Some(Cmd::Serve { not_at_login: true, .. }) => return serve::not_at_login(),
+        Some(Cmd::Serve { port, at_login, stay_awake, .. }) => Some((port, at_login, stay_awake)),
         Some(cmd) => return run_cmd(cmd, &config).await,
         None => None,
     };
     if serve.is_some() && config.auto_approve {
         // Every turn turns it off anyway (see serve.rs); say so up front.
         anyhow::bail!("`shuttle serve` always asks before running tools; drop -y, or auto_approve from the config");
+    }
+    if let Some((port, true, _)) = serve {
+        return serve::at_login(port);
     }
 
     interrupt::spawn_watcher();
@@ -178,8 +192,8 @@ async fn main() -> Result<()> {
         }
     }
 
-    if let Some(port) = serve {
-        let result = serve::run(shell, events, port).await;
+    if let Some((port, _, stay_awake)) = serve {
+        let result = serve::run(shell, events, port, stay_awake).await;
         llamacpp::stop_all();
         if let Err(e) = result {
             eprintln!("Error: {e:?}");

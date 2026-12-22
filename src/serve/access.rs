@@ -13,6 +13,7 @@
 
 use anyhow::{bail, Context, Result};
 use axum::http::{header, HeaderMap, Method, Uri};
+use std::sync::{Arc, OnceLock};
 
 /// This machine on its tailnet.
 pub struct Tailnet {
@@ -56,7 +57,8 @@ fn parse_status(json: &[u8]) -> Result<Tailnet> {
 
 pub struct Access {
     key: String,
-    tailnet: Option<Tailnet>,
+    /// Set once Tailscale is connected; nobody gets in from there before.
+    tailnet: Arc<OnceLock<Tailnet>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -70,7 +72,7 @@ pub enum Verdict {
 const COOKIE: &str = "shuttle-key";
 
 impl Access {
-    pub fn new(key: String, tailnet: Option<Tailnet>) -> Self {
+    pub fn new(key: String, tailnet: Arc<OnceLock<Tailnet>>) -> Self {
         Self { key, tailnet }
     }
 
@@ -87,7 +89,7 @@ impl Access {
         let Some(host) = get("host") else { return Verdict::Deny("no Host header") };
         let name = host.rsplit_once(':').map_or(host, |(name, _)| name).to_ascii_lowercase();
         let local = matches!(name.as_str(), "127.0.0.1" | "localhost");
-        let ours = self.tailnet.as_ref().is_some_and(|t| name == t.dns_name || t.dns_name.split('.').next() == Some(&name));
+        let ours = self.tailnet.get().is_some_and(|t| name == t.dns_name || t.dns_name.split('.').next() == Some(&name));
         if !local && !ours {
             return Verdict::Deny("unknown host name");
         }
@@ -109,7 +111,7 @@ impl Access {
         // only who it names counts.
         if headers.contains_key("tailscale-user-login") {
             let user = get("tailscale-user-login").unwrap_or("");
-            return match &self.tailnet {
+            return match self.tailnet.get() {
                 Some(t) if t.login.eq_ignore_ascii_case(user) => Verdict::Allow,
                 _ => Verdict::Deny("this Tailscale user may not use this shuttle"),
             };
@@ -147,7 +149,7 @@ mod tests {
     fn check(method: Method, uri: &str, headers: &[(&'static str, &str)]) -> Verdict {
         let tailnet = Tailnet { login: "me@example.com".into(), dns_name: "pc.tail1234.ts.net".into(), https: true };
         let headers = headers.iter().map(|(k, v)| (header::HeaderName::from_static(k), v.parse().unwrap())).collect();
-        Access::new("secret".into(), Some(tailnet)).check(&method, &uri.parse().unwrap(), &headers)
+        Access::new("secret".into(), Arc::new(OnceLock::from(tailnet))).check(&method, &uri.parse().unwrap(), &headers)
     }
 
     fn denied(v: Verdict) -> bool {
@@ -160,6 +162,19 @@ mod tests {
         assert_eq!(check(Method::GET, "/", &[("host", "pc:8717"), ME]), Verdict::Allow);
         let post = [("host", NAME), ME, ("x-shuttle", "1"), ("origin", "http://pc.tail1234.ts.net:8717")];
         assert_eq!(check(Method::POST, "/send", &post), Verdict::Allow);
+    }
+
+    #[test]
+    fn the_owner_gets_in_once_tailscale_connects() {
+        let tailnet = Arc::new(OnceLock::new());
+        let access = Access::new("secret".into(), tailnet.clone());
+        let headers = [("host", NAME), ME].map(|(k, v)| (header::HeaderName::from_static(k), v.parse().unwrap()));
+        let headers = HeaderMap::from_iter(headers);
+        let check = || access.check(&Method::GET, &Uri::from_static("/"), &headers);
+        assert!(denied(check()));
+        let t = Tailnet { login: "me@example.com".into(), dns_name: "pc.tail1234.ts.net".into(), https: true };
+        let _ = tailnet.set(t);
+        assert_eq!(check(), Verdict::Allow);
     }
 
     #[test]

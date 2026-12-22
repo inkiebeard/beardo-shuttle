@@ -34,6 +34,8 @@ pub enum What {
     Rewind { n: usize, expect: String, how: How },
     /// Refresh the list of installed models.
     Models,
+    /// See how the local servers are doing.
+    Servers,
     /// The settings in effect.
     Settings(oneshot::Sender<Value>),
     /// Change a setting, or with None go back to the config's.
@@ -94,6 +96,8 @@ struct Inner {
     session: String,
     sessions: Vec<(String, String)>,
     models: Value,
+    /// Local servers this machine has.
+    servers: Value,
     aliases: Value,
     last_id: u64,
     waiting: Option<(u64, oneshot::Sender<bool>)>,
@@ -112,7 +116,7 @@ impl Inner {
         };
         json!({
             "busy": self.busy, "status": self.status, "model": self.model, "session": self.session,
-            "sessions": self.sessions, "models": self.models, "aliases": self.aliases,
+            "sessions": self.sessions, "models": self.models, "servers": self.servers, "aliases": self.aliases,
             "queue": self.queue.iter().filter_map(queued).collect::<Vec<_>>(),
         })
     }
@@ -176,7 +180,7 @@ pub struct Hub {
 
 impl Hub {
     pub fn new(shell: &Shell, keys: Arc<Passkeys>) -> Self {
-        let mut inner = Inner { models: json!([]), ..Default::default() };
+        let mut inner = Inner { models: json!([]), servers: json!([]), ..Default::default() };
         inner.load(&shell.session);
         inner.mirror(shell);
         Self { inner: Mutex::new(inner), changes: broadcast::channel(1024).0, added: Notify::new(), keys }
@@ -286,6 +290,10 @@ impl Hub {
 
     pub fn models(&self, models: Value) {
         self.inner.lock().unwrap().models = models;
+    }
+
+    pub fn servers(&self, servers: Value) {
+        self.inner.lock().unwrap().servers = servers;
     }
 
     /// Put a prompt in a page's input, to edit and send again.
