@@ -11,6 +11,7 @@ mod interrupt;
 mod llamacpp;
 mod markdown;
 mod ollama;
+mod pull;
 mod repeat;
 mod serve;
 mod servers;
@@ -108,7 +109,7 @@ enum Cmd {
         stay_awake: bool,
     },
     /// Download a model, e.g. `qwen3:4b` or `hf.co/<user>/<repo>:<quant>`
-    Pull { name: String },
+    Pull(pull::Pull),
     /// Read text aloud with Piper, as the window does (tts.* settings apply)
     #[cfg(feature = "gui")]
     Say {
@@ -269,14 +270,13 @@ async fn run_cmd(cmd: Cmd, config: &Config) -> Result<()> {
         }
         // main runs it, since it needs a session.
         Cmd::Serve { .. } => unreachable!("handled in main"),
-        Cmd::Pull { name } => {
+        Cmd::Pull(pull) => {
             let client = backend::make(config)?;
             let (events, mut progress) = mpsc::unbounded_channel();
             let mut view = ui::TerminalView::default();
-            match drive(client.pull(&name, &events), &mut progress, &mut view, config).await {
+            match drive(pull.run(&*client, &events), &mut progress, &mut view, config).await {
                 Some(result) => {
-                    result?;
-                    println!("pulled {name}");
+                    println!("pulled {}", result?);
                 }
                 None => eprintln!("{}", ui::dim("pull stopped; run it again to resume")),
             }
@@ -535,9 +535,9 @@ impl Repl {
                     println!();
                 }
             }
-            Outcome::Pull(name) => {
+            Outcome::Pull(pull) => {
                 let shell = &self.shell;
-                let pull = shell::pull(&shell.agent, &name);
+                let pull = shell::pull(&shell.agent, &pull);
                 match drive(pull, &mut self.events, &mut self.view, &shell.agent.config).await {
                     Some(Ok(lines)) => print_lines(&lines),
                     Some(Err(e)) => eprintln!("{} {e:#}", ui::paint(ui::ERR, "error:")),

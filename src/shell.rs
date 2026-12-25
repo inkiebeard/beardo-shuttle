@@ -7,6 +7,7 @@ use crate::aliases::{self, Aliases};
 use crate::config::{self, Config, Overrides};
 use crate::backend::{self, Backend};
 use crate::ollama::{same_model, Message};
+use crate::pull::Pull;
 use crate::session::Session;
 use crate::tools::{self, Registry};
 use anyhow::Result;
@@ -26,6 +27,9 @@ pub const HELP: &str = "\
 /image <path>      attach a PNG or JPEG to your next prompt
 /image             list what's attached · /image clear drops it all
 /pull <model>      download a model, e.g. qwen3:4b or hf.co/<user>/<repo>:<quant>
+                   --quant <level> picks a Hugging Face quantization
+                   --format gguf   finds the publisher's GGUF version
+                   --insecure      allows a registry without a valid certificate
 /remove <model>    delete an installed model from disk
 /alias <name>      give the current model a short name to use in place of its
                    own (/alias <model> <name> for another; /alias lists them)
@@ -90,7 +94,7 @@ pub enum Outcome {
     Rewound { prompt: String, retry: bool, notes: Lines },
     /// Download a model. The front end runs `pull`, since its progress
     /// streams through events like a reply.
-    Pull(String),
+    Pull(Pull),
     /// The installed models changed: what to show, as for `Show`.
     ModelsChanged(Lines),
     /// Local servers were looked at or changed: what to show.
@@ -448,8 +452,8 @@ impl Shell {
                 say(Tone::Dim, "attachments dropped")
             }
             ("image", Some(path)) => self.attach(path).await?,
-            ("pull", None) => say(Tone::Error, "usage: /pull <model>, e.g. /pull qwen3:4b or /pull hf.co/<user>/<repo>:<quant>"),
-            ("pull", Some(name)) => return Ok(Outcome::Pull(name.to_string())),
+            ("pull", None) => say(Tone::Error, crate::pull::USAGE),
+            ("pull", Some(what)) => return Ok(Outcome::Pull(Pull::parse(what)?)),
             ("remove", None) => say(Tone::Error, "usage: /remove <model>; /model --list lists them"),
             ("remove", Some(name)) => {
                 self.remove_model(name).await?;
@@ -580,11 +584,11 @@ impl Shell {
     }
 }
 
-/// Download `name` with the session's backend, progress going out as
+/// Download a model with the session's backend, progress going out as
 /// events. Takes the agent alone so a front end can drive it while still
 /// reading the agent's config and events.
-pub async fn pull(agent: &Agent, name: &str) -> Result<Lines> {
-    agent.client.pull(name, &agent.events).await?;
+pub async fn pull(agent: &Agent, pull: &Pull) -> Result<Lines> {
+    let name = pull.run(&*agent.client, &agent.events).await?;
     agent.forget_models();
     Ok(vec![(Tone::Normal, format!("pulled {name}")), (Tone::Dim, format!("switch to it with /model {name}"))])
 }

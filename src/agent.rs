@@ -248,7 +248,7 @@ mod tests {
         async fn chat_stream(&self, _: &str, _: &[Message], _: &[serde_json::Value], _: ChatOptions, _: &Events) -> Result<Message> {
             bail!("not used")
         }
-        async fn pull(&self, _: &str, _: &Events) -> Result<()> {
+        async fn pull(&self, _: &str, _: bool, _: &Events) -> Result<()> {
             Ok(())
         }
         async fn remove(&self, _: &str) -> Result<()> {
@@ -277,7 +277,7 @@ mod tests {
             self.0.lock().unwrap().push(messages.to_vec());
             Ok(Message::new(Role::Assistant, "ok"))
         }
-        async fn pull(&self, _: &str, _: &Events) -> Result<()> {
+        async fn pull(&self, _: &str, _: bool, _: &Events) -> Result<()> {
             Ok(())
         }
         async fn remove(&self, _: &str) -> Result<()> {

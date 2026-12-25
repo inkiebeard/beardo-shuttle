@@ -22,7 +22,7 @@ impl Drawer for Models {
 
     fn controls(&mut self, app: &mut App, ui: &mut egui::Ui) {
         let idle = app.state.busy.is_none();
-        let hover = "Download a model: an Ollama library name (qwen3:4b) or hf.co/<user>/<repo>:<quant>";
+        let hover = "Download a model: an Ollama library name (qwen3:4b) or hf.co/<user>/<repo>:<quant>. Takes /pull's options, such as --format gguf";
         if let Some(name) = entry(ui, idle, &mut self.pull, "pull a model, Enter", hover) {
             app.send_text(format!("/pull {name}"), vec![]);
         }

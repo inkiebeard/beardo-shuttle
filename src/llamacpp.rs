@@ -550,8 +550,8 @@ fn error_message(body: &str) -> String {
 impl Backend for LlamaCpp {
     /// Pulled by Ollama's server into the store llama-server reads; Ollama
     /// has to be running for this, though not for using what it pulled.
-    async fn pull(&self, model: &str, events: &Events) -> Result<()> {
-        self.ollama.pull_model(model, events).await.map_err(|e| {
+    async fn pull(&self, model: &str, insecure: bool, events: &Events) -> Result<()> {
+        self.ollama.pull_model(model, insecure, events).await.map_err(|e| {
             if e.to_string().contains("cannot reach ollama") {
                 e.context("pulling uses Ollama's server: start Ollama (llama-server then runs what it downloads)")
             } else {

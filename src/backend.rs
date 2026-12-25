@@ -33,7 +33,8 @@ pub trait Backend: Send + Sync {
 
     /// Download `model` (an Ollama library name such as `qwen3:4b`, or
     /// `hf.co/<user>/<repo>:<quant>`), reporting progress through `events`.
-    async fn pull(&self, model: &str, events: &Events) -> Result<()>;
+    /// `insecure` allows a registry without a valid certificate.
+    async fn pull(&self, model: &str, insecure: bool, events: &Events) -> Result<()>;
 
     /// Delete an installed model from disk.
     async fn remove(&self, model: &str) -> Result<()>;

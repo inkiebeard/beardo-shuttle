@@ -94,7 +94,11 @@ sampling parameters, and the context window it is loaded with right now.
 
 `/pull <model>` (or `shuttle pull <model>`) downloads a model: a name from the
 [Ollama library](https://ollama.com/library) such as `qwen3:4b`, or a GGUF on
-Hugging Face as `hf.co/<user>/<repo>:<quant>`. Progress shows as it goes, and
+Hugging Face as `hf.co/<user>/<repo>:<quant>`. `--quant Q4_K_M` is another way
+to give the quantization. If a repository isn't GGUF, shuttle lists the GGUF
+versions Hugging Face knows of, and `--format gguf` takes the one from the same
+publisher, if there is one; nothing is converted on your machine. `--insecure`
+allows a registry without a valid certificate. Progress shows as it goes, and
 Ctrl-C (Stop in the window) stops it; pulling the same model again resumes
 where it left off. In the window, **⬇ pull a model…** at the bottom of the
 model list starts the command in the input. Downloads go through Ollama, so

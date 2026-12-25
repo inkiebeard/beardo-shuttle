@@ -218,11 +218,48 @@ impl Client {
     /// Download a model into Ollama's store, reporting progress through
     /// `events` as `Event::Progress`. A pull that is cut off resumes where it
     /// stopped next time, since Ollama keeps the parts it has.
-    pub async fn pull_model(&self, model: &str, events: &Events) -> Result<()> {
+    pub async fn pull_model(&self, model: &str, insecure: bool, events: &Events) -> Result<()> {
+        let Err(error) = self.pull_once(model, insecure, events).await else { return Ok(()) };
+        if !error.to_string().contains("no Location header") {
+            return Err(error);
+        }
+        let Some((repo, tag)) = crate::pull::hugging_face(model) else { return Err(error) };
+        let _ = events.send(Event::Progress { text: format!("{model}: fetching the files Ollama can't"), fraction: None });
+        if let Err(e) = self.hand_over_small_files(repo, tag.unwrap_or("latest")).await {
+            bail!("{error} (shuttle tried to fetch the file itself: {e:#})");
+        }
+        self.pull_once(model, insecure, events).await
+    }
+
+    /// Give Ollama a Hugging Face model's small parts, such as its licence.
+    /// Hugging Face sends large files by way of a redirect and may send small
+    /// ones directly, which Ollama fails on with "no Location header". Ollama
+    /// checks each part against its digest, and then skips it when pulling.
+    async fn hand_over_small_files(&self, repo: &str, tag: &str) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Manifest { layers: Vec<Layer> }
+        #[derive(Deserialize)]
+        struct Layer { digest: String, size: u64 }
+        let base = format!("https://huggingface.co/v2/{repo}");
+        let manifest: Manifest =
+            self.http.get(format!("{base}/manifests/{tag}")).send().await?.error_for_status()?.json().await?;
+        for part in manifest.layers.iter().filter(|l| l.size <= SMALL_FILE) {
+            let file = self.http.get(format!("{base}/blobs/{}", part.digest)).send().await?.error_for_status()?;
+            self.http
+                .post(format!("{}/api/blobs/{}", self.host, part.digest))
+                .body(file.bytes().await?)
+                .send()
+                .await?
+                .error_for_status()?;
+        }
+        Ok(())
+    }
+
+    async fn pull_once(&self, model: &str, insecure: bool, events: &Events) -> Result<()> {
         let resp = self
             .http
             .post(format!("{}/api/pull", self.host))
-            .json(&serde_json::json!({ "model": model, "stream": true }))
+            .json(&serde_json::json!({ "model": model, "insecure": insecure, "stream": true }))
             .send()
             .await
             .map_err(|e| self.explain(e))?;
@@ -275,6 +312,9 @@ impl Client {
         Ok(())
     }
 }
+
+/// The largest file Hugging Face may send directly rather than by redirect.
+const SMALL_FILE: u64 = 10_000_000;
 
 /// A pull's overall progress. Ollama reports each part of a model (its
 /// weights, template, licence...) on its own line with that part's bytes, so
@@ -361,8 +401,8 @@ fn pull_error(model: &str, message: &str) -> String {
 
 #[async_trait]
 impl Backend for Client {
-    async fn pull(&self, model: &str, events: &Events) -> Result<()> {
-        self.pull_model(model, events).await
+    async fn pull(&self, model: &str, insecure: bool, events: &Events) -> Result<()> {
+        self.pull_model(model, insecure, events).await
     }
 
     async fn remove(&self, model: &str) -> Result<()> {

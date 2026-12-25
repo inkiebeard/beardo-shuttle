@@ -41,7 +41,7 @@ impl Backend for Scripted {
         };
         Ok(serde_json::from_value(reply)?)
     }
-    async fn pull(&self, _: &str, _: &Events) -> Result<()> {
+    async fn pull(&self, _: &str, _: bool, _: &Events) -> Result<()> {
         Ok(())
     }
     async fn remove(&self, _: &str) -> Result<()> {

@@ -675,8 +675,8 @@ impl Worker {
                     run.hub.reload(shell, Lines::new());
                 }
             }
-            Outcome::Pull(name) => {
-                if let Some(lines) = run.drive(crate::shell::pull(&shell.agent, &name)).await {
+            Outcome::Pull(pull) => {
+                if let Some(lines) = run.drive(crate::shell::pull(&shell.agent, &pull)).await {
                     run.hub.output(lines);
                 }
                 self.list_models().await;

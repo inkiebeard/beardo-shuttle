@@ -233,13 +233,13 @@ async fn worker(
                     retry,
                     notes,
                 },
-                Outcome::Pull(name) => {
+                Outcome::Pull(pull) => {
                     let result = tokio::select! {
-                        res = crate::shell::pull(&shell.agent, &name) => Some(res),
+                        res = crate::shell::pull(&shell.agent, &pull) => Some(res),
                         _ = cancel.recv() => None,
                     };
                     let done = match result {
-                        None => Done::Output { lines: vec![(Tone::Dim, format!("pull of {name} stopped; /pull it again to resume"))], quiet: false },
+                        None => Done::Output { lines: vec![(Tone::Dim, format!("pull of {} stopped; /pull it again to resume", pull.model))], quiet: false },
                         Some(Ok(lines)) => Done::Output { lines, quiet: false },
                         Some(Err(e)) => Done::Output { lines: vec![(Tone::Error, format!("error: {e:#}"))], quiet: false },
                     };
