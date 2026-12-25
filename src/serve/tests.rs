@@ -227,7 +227,7 @@ async fn denying_and_stopping_run_nothing() {
 #[tokio::test]
 async fn settings_need_the_page_unlocked() {
     let page = Page::open("serve-commands").await;
-    let locked = ["/set search.region au-en", "/config", "/image C:/secret.png", "/forget x", "/system hi", "/pull m", "/remove m"];
+    let locked = ["/set search.region au-en", "/config", "/image C:/secret.png", "/forget x", "/system hi", "/pull m", "/remove m", "/alias m x", "/unalias x"];
     for cmd in locked.iter().chain(&["/quit", "/set auto_approve true"]) {
         assert_eq!(page.post("/send", json!({ "text": cmd })).await, 423, "{cmd}");
     }

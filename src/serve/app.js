@@ -177,9 +177,14 @@ function receive(m) {
   } else if (m.type === "status") {
     meta.status = m.text;
     showStatus();
+    showModelsBusy();
   } else if (m.type === "entry") {
     const ended = entries[m.i]?.live && !m.entry.live;
     following(() => { entries[m.i] = m.entry; show(m.i); });
+    // It would be hidden behind the list.
+    const wrong = m.entry.kind === "output" && m.entry.lines.filter(([tone]) => tone === "error").map(([, text]) => text).join("\n");
+    if (wrong && $("models").open) modelsProblem(wrong);
+    if (m.entry.kind === "output" && m.entry.lines[0]?.[1].startsWith("pulled ")) downloaded();
     if (ended && m.entry.text && kept("auto-read") === "on" && !document.hidden) speak(m.entry.text);
     showStatus();
   } else if (m.type === "append") {
@@ -216,7 +221,10 @@ function showMeta(next) {
     return row;
   }));
   if ($("sessions").open) listSessions();
-  if ($("models").open) listModels();
+  if ($("models").open) {
+    listModels();
+    showModelsBusy();
+  }
   $("open-servers").hidden = !meta.servers.length;
   if ($("servers").open) listServers();
   showStatus();
@@ -452,43 +460,116 @@ $("new-session").onsubmit = (e) => {
 
 // What choosing a model does: switch to it, unless retrying a message.
 let picked = null;
+// The model whose details are open, with its short name as typed so far.
+let managing = null;
+const modelsProblem = (why) => { $("models-problem").textContent = why; };
+const manage = (text) => {
+  modelsProblem("");
+  return post("/send", { text, quiet: true }, modelsProblem);
+};
+
 function pickModel(act) {
   picked = act;
+  managing = null;
+  modelsProblem("");
   $("models-title").textContent = act ? "Retry with" : "Models";
   $("pull").hidden = !!act;
   listModels();
+  showModelsBusy();
   $("models").showModal();
-  if (!meta.models.length && !meta.busy) post("/models");
+  if (!meta.busy) post("/models", {}, () => {});
+}
+
+// A download runs behind the list, so say how it's going there too.
+function showModelsBusy() {
+  $("models-busy").hidden = !(connected && meta.busy && meta.status);
+  $("models-status").textContent = meta.status;
 }
 
 function listModels() {
-  const rows = meta.models.map((m) => {
+  // The list is drawn afresh whenever anything changes, even mid-word.
+  const typing = document.activeElement?.id === "alias" ? document.activeElement.selectionStart : null;
+  const rows = meta.models.flatMap((m) => {
     const about = [label(m.name) === m.name ? "" : m.name, m.size, m.can].filter(Boolean).join(" · ");
     const row = item(m.name === meta.model, label(m.name), about, () => {
       $("models").close();
       if (picked) picked(m.name);
       else if (m.name !== meta.model) quietly(`/model ${m.name}`);
     });
-    if (!picked && m.name !== meta.model) {
-      row.append(button("Remove", "small", () => needing(() => {
-        if (confirm(`Delete ${m.name} from the computer's disk?`)) quietly(`/remove ${m.name}`);
-      })));
-    }
-    return row;
+    if (picked) return [row];
+    const open = managing?.name === m.name;
+    const more = button("⋯", "bare", () => {
+      managing = open ? null : { name: m.name, alias: meta.aliases[m.name] ?? "" };
+      listModels();
+    });
+    more.ariaLabel = `Manage ${label(m.name)}`;
+    more.ariaExpanded = open;
+    row.append(more);
+    return open ? [row, modelDetails(m)] : [row];
   });
   $("model-list").replaceChildren(...(rows.length ? rows : [el("p", "dim", "No models found. Is the model server running?")]));
+  if (typing !== null && $("alias")) {
+    $("alias").focus();
+    $("alias").setSelectionRange(typing, typing);
+  }
+}
+
+function modelDetails(m) {
+  const box = el("div", "details");
+  const facts = [["Family", m.family], ["Parameters", m.size], ["Quantization", m.quant], ["Longest context", m.context?.toLocaleString()], ["Can use", m.can]];
+  const list = el("dl");
+  for (const [name, value] of facts) if (value) list.append(el("dt", "", name), el("dd", "", value));
+
+  const form = el("form", "row"), alias = el("input"), save = el("button", "", "Save");
+  alias.id = "alias";
+  alias.placeholder = "Short name";
+  alias.ariaLabel = `Short name for ${m.name}`;
+  alias.autocapitalize = "off";
+  alias.autocomplete = "off";
+  alias.spellcheck = false;
+  alias.value = managing.alias;
+  alias.oninput = () => { managing.alias = alias.value; };
+  form.append(alias, save);
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const old = meta.aliases[m.name] ?? "", next = alias.value.trim().replace(/\s+/g, "-");
+    // Left empty, the model goes back to its own name.
+    if (next !== old) needing(() => manage(next ? `/alias ${m.name} ${next}` : `/unalias ${old}`));
+  };
+  box.append(list, form);
+
+  if (m.name === meta.model) {
+    box.append(el("p", "dim", "In use. Switch to another model to remove this one."));
+  } else {
+    box.append(button("Remove from disk", "remove", () => needing(() => {
+      if (confirm(`Delete ${m.name} from the computer's disk?`)) manage(`/remove ${m.name}`);
+    })));
+  }
+  return box;
 }
 
 $("open-models").onclick = () => pickModel(null);
+$("models-stop").onclick = () => post("/stop", {}, modelsProblem);
+$("pull-name").oninput = () => {
+  $("pull-options").hidden = !/^\s*(https:\/\/)?(hf\.co|huggingface\.co)\//i.test($("pull-name").value);
+};
+function downloaded() {
+  $("pull").reset();
+  $("pull-options").hidden = true;
+}
 $("pull").onsubmit = (e) => {
   e.preventDefault();
-  const name = $("pull-name").value.trim();
-  if (!name) return;
+  let what = $("pull-name").value.trim();
+  if (!what) return;
+  if (!$("pull-options").hidden) {
+    const quant = $("pull-quant").value.trim();
+    if (quant) what += ` --quant ${quant}`;
+    if ($("pull-gguf").checked) what += " --format gguf";
+  }
   needing(async () => {
-    if (await post("/send", { text: `/pull ${name}` })) {
-      $("pull-name").value = "";
-      $("models").close();
-    }
+    modelsProblem("");
+    // What was typed stays until it has downloaded, in case it needs a change.
+    await post("/send", { text: `/pull ${what}` }, modelsProblem);
   });
 };
 

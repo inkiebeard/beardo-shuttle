@@ -290,10 +290,15 @@ it is plugged in, though the screen still turns off. On battery, or with the lid
 shut, it sleeps as usual.
 
 The page does most of what the window does: formatted replies, sessions (☰),
-models (tap the name at the top), photos (📎), queued messages, and Copy, Edit,
+models, photos (📎), queued messages, and Copy, Edit,
 Retry and Branch on each prompt. Replies can be read aloud with the device's own
 voices; Piper isn't used. Tool calls show their arguments and diff with
 Approve/Deny buttons.
+
+Tap the name at the top for the models: tap one to switch to it, or ⋯ beside it
+for its details, to give it a short name or to remove it from disk. Downloads
+start there too, with their progress; a Hugging Face name brings up the options
+`/pull` takes for one.
 
 A turn carries on if the phone locks or loses its connection, and the page
 catches up when it returns, with any approval still waiting. Every open page
@@ -319,7 +324,7 @@ Anyone who can use the page can run commands on the machine, so:
 
 ### Unlocking
 
-Settings, the system prompt, pulling and removing models, deleting sessions,
+Settings, the system prompt, pulling, naming and removing models, deleting sessions,
 starting and stopping [local servers](#local-servers), and the commands that go
 with them need the page unlocked (🔒) with a passkey: your
 phone's fingerprint, face or PIN check. The first time on each device, the page

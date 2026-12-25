@@ -47,8 +47,16 @@
 
 <dialog id="models" aria-labelledby="models-title">
   <div class="top"><h2 id="models-title">Models</h2><button type="button" class="bare close" aria-label="Close">✕</button></div>
+  <form id="pull">
+    <div class="row"><input id="pull-name" placeholder="qwen3:4b or hf.co/user/repo" aria-label="Model to download" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><button>Download</button></div>
+    <div id="pull-options" hidden>
+      <label class="switch"><input id="pull-gguf" type="checkbox"> If it isn't GGUF, get the publisher's GGUF version</label>
+      <div class="row"><input id="pull-quant" placeholder="Quantization, e.g. Q4_K_M (optional)" aria-label="Quantization" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></div>
+    </div>
+  </form>
+  <div id="models-busy" class="busy" hidden><span id="models-status" role="status"></span><button id="models-stop" type="button">Stop</button></div>
+  <p id="models-problem" class="error text" role="alert"></p>
   <div id="model-list" class="list"></div>
-  <form id="pull" class="row"><input id="pull-name" placeholder="qwen3:4b" aria-label="Model to download" autocapitalize="off" autocomplete="off"><button>Download</button></form>
 </dialog>
 
 <dialog id="servers" aria-labelledby="servers-title">

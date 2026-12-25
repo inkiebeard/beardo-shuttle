@@ -715,7 +715,10 @@ impl Worker {
         // something will say why.
         if let Ok(cards) = self.shell.agent.client.list_cards().await {
             let row = |c: &crate::ollama::ModelCard| {
-                json!({ "name": c.name, "size": c.details.parameter_size, "can": c.notable_capabilities().join(", "), "vision": c.supports_vision() })
+                json!({
+                    "name": c.name, "size": c.details.parameter_size, "can": c.notable_capabilities().join(", "), "vision": c.supports_vision(),
+                    "family": c.details.family, "quant": c.details.quantization_level, "context": c.max_context(),
+                })
             };
             self.run.hub.models(cards.iter().map(row).collect());
         }

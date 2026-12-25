@@ -30,6 +30,8 @@ input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--accent); v
 
 header { display: flex; align-items: center; gap: 4px; padding: 4px var(--edge); border-bottom: 1px solid var(--line); }
 .titles { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; text-align: left; }
+.titles { position: relative; padding-right: 24px !important; }
+.titles::after { content: "▾"; position: absolute; right: 6px; top: 50%; translate: 0 -50%; color: var(--dim); }
 .titles span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 #session { font-weight: 600; }
 #model { color: var(--dim); font-size: 13px; }
@@ -91,6 +93,11 @@ th, td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; ver
 th { background: var(--box); }
 
 dialog { width: min(480px, 100vw - 16px); max-height: 88dvh; overflow-y: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); color: var(--fg); padding: 8px 16px 16px; }
+#settings, #models { width: min(1000px, 100vw - 16px); }
+/* Side by side where there's room; long text gets the whole width. */
+#common, #others { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); column-gap: 24px; }
+.setting:has(textarea) { grid-column: 1 / -1; }
+@media (min-width: 700px) { .setting textarea { min-height: 220px; } }
 dialog::backdrop { background: rgb(0 0 0 / .5); }
 .top { display: flex; justify-content: space-between; align-items: center; position: sticky; top: -8px; background: var(--bg); }
 h2 { font-size: 18px; margin: 8px 0; }
@@ -101,6 +108,15 @@ h2 { font-size: 18px; margin: 8px 0; }
 .item .pick div { color: var(--dim); font-size: 13px; }
 .item a.small { padding: 6px 8px; font-size: 13px; color: var(--accent); }
 .item.on .pick { color: var(--accent); font-weight: 600; }
+.details { padding: 4px 0 12px 12px; border-bottom: 1px solid var(--line); }
+.details dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 4px 0; font-size: 14px; }
+.details dt { color: var(--dim); }
+.details dd { margin: 0; overflow-wrap: anywhere; }
+.details p { margin: 4px 0; font-size: 14px; }
+.remove { color: var(--bad); }
+.busy { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--dim); }
+.busy span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#models-problem { margin: 8px 0; overflow-wrap: anywhere; }
 .setting { padding: 8px 0; border-bottom: 1px solid var(--line); }
 .setting .label { display: flex; justify-content: space-between; align-items: center; min-height: 32px; font-size: 14px; overflow-wrap: anywhere; }
 .setting input:not([type=checkbox]), .setting textarea, .setting select { width: 100%; }
